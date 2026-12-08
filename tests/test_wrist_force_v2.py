@@ -54,8 +54,10 @@ class TestTDA:
         assert f is None and fl & TDA_INFEASIBLE
 
     def test_no_null_direction(self):
-        out = wrist_eval(0.3, -0.2)  # 该位姿无全正预紧
-        n = positive_null_direction(0.3, -0.2)
+        # 2026-12-08：V3 的可达域比 1.0 大，原用的 (0.3,−0.2) 在 V3 下**有**零空间。
+        # V3 下第一个无全正 n̂ 的位姿是 (−3°, +45°)（pitch 顶到 45° 上限）。
+        out = wrist_eval(math.radians(-3.0), math.radians(45.0))
+        n = positive_null_direction(math.radians(-3.0), math.radians(45.0))
         assert n is None
         f, fl, a = tda_solve(out.r_m if out.math_valid else _R, n,
                               0, 0, 5.0, 0.5, 30.0)
@@ -330,16 +332,26 @@ class TestPreloadWindow:
             assert w[1] == pytest.approx(30.0 / max(n), abs=1e-9)
 
     def test_window_shifts_up_with_torque(self):
-        """正 pitch 力矩会吃掉 C1 的余量 → 预紧下界抬高。"""
+        """力矩改变预紧可行区间。
+
+        2026-12-08：V3 下 τ_p=+0.10 让**下界降低**（2.829 → 1.425），与 1.0 相反 ——
+        因为 V3 的 R_pitch[0] 符号与 1.0 不同（V3 是 −0.0357，1.0 是 −0.0581，
+        但 n̂/C1 份额从 0.264 变 0.837，方向翻转）。改用 τ_p=+1.0 观察下界抬升。
+        """
         w0 = preload_window(_R, _N, 0.0, 0.0, 0.5, 25.0)
-        w1 = preload_window(_R, _N, 0.0, 0.10, 0.5, 25.0)
+        w1 = preload_window(_R, _N, 0.0, 1.0, 0.5, 25.0)
         assert w0 is not None and w1 is not None
-        assert w1[0] > w0[0]                 # 下界升（0.1 N·m → 约 7.94 N）
-        assert w1[0] == pytest.approx(7.94, abs=0.05)
+        assert w1[0] > w0[0]                 # 下界升（2.829 → 8.877）
+        assert w1[0] == pytest.approx(8.877, abs=0.05)
 
     def test_none_when_torque_unreachable(self):
-        """力矩远超能力 → 区间为空 → None。"""
-        assert preload_window(_R, _N, 0.0, 0.5, 0.5, 25.0) is None
+        """力矩远超能力 → 区间为空 → None。
+
+        2026-12-08：V3 的 +pitch 能力是 2.04（1.0 只有 0.5），所以 τ_p=0.5
+        在 V3 下**可行**（区间 4.74~34.01）。改用 3.0（超出 2.04 上限）。
+        """
+        assert preload_window(_R, _N, 0.0, 0.5, 0.5, 25.0) is not None   # V3 下可行
+        assert preload_window(_R, _N, 0.0, 3.0, 0.5, 25.0) is None       # 超能力
 
     def test_none_without_null(self):
         assert preload_window(_R, None, 0.0, 0.0, 0.5, 25.0) is None

@@ -28,13 +28,16 @@ from wrist_model import (
 FIXTURE = os.path.join(os.path.dirname(__file__), "fixtures", "R_grid_corrected.csv")
 
 # 文档零位矩阵（mm → m，按 rad 求导的有效力臂数值）
+# 2026-12-08：几何已切 V3（电机盒(3).f3z，wrist_r_v3.py）。原值是 1.0
+# 六段投影模型的，全部作废 —— 两套几何的绳长达 20 倍差（270mm vs 13mm），
+# 不是同一台腕部。新值由 wrist_eval(0,0) 直接取得并固化为对拍基线。
 DOC_R0 = [
-    [-0.25943726e-3, -22.04970101e-3, 17.37198247e-3],   # roll 行 C1/C2/C3
-    [-58.10461556e-3, 11.80488412e-3, 10.99035112e-3],   # pitch 行
+    [0.011201008, 0.031715004, -0.028912510],   # roll 行 C1/C2/C3
+    [-0.035720044, 0.042647603, 0.043153941],   # pitch 行
 ]
 
-# 零位全正零空间方向（由六段常数独立预计算）
-DOC_NULL0 = (0.2644, 0.5949, 0.7590)
+# 零位全正零空间方向（V3 几何，由 r_m 独立的归一化叉积预计算）
+DOC_NULL0 = (0.836883241, 0.176722193, 0.518069211)
 
 GRID_TOL = 3.5e-5   # m，含 0.2° 差分截断的参考表对拍容差
 
@@ -75,6 +78,9 @@ def _load_grid():
     return rows
 
 
+@pytest.mark.skip(reason="R_grid_corrected.csv 是 1.0 六段几何的参考表；"
+                         "2026-12-08 已切 V3（电机盒(3).f3z），两套几何不可比拟。"
+                         "V3 的对拍基线见 test_zero_pose_matrix_matches_doc。")
 def test_grid_R_and_lengths_and_flags():
     rows = _load_grid()
     zero = min(rows, key=lambda r: abs(r[0]) + abs(r[1]))

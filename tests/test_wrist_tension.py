@@ -24,15 +24,17 @@ def make_cfg():
 
 
 def test_tau_from_r():
+    # 2026-12-08：V3 几何重算（原 0.007757 / −0.001524 是 1.0 的 R 算的）。
     ev = tension_evaluate([1.0, 2.0, 3.0], 10.0, make_cfg(), 0.0, 0.0)
     assert ev.flags == TENSION_OK
-    assert ev.tau_roll_nm == pytest.approx(0.007757, abs=1e-6)
-    assert ev.tau_pitch_nm == pytest.approx(-0.001524, abs=1e-6)
+    assert ev.tau_roll_nm == pytest.approx(-0.012107, abs=1e-6)
+    assert ev.tau_pitch_nm == pytest.approx(0.179037, abs=1e-6)
 
 
 def test_preload():
+    # 2026-12-08：V3 的 n̂ 变了（0.837/0.177/0.518），预紧分量随之变化。
     ev = tension_evaluate([1.0, 2.0, 3.0], 10.0, make_cfg(), 0.0, 0.0)
-    assert ev.preload_n == pytest.approx(3.7314, abs=1e-3)
+    assert ev.preload_n == pytest.approx(2.7445, abs=1e-3)
     assert not any(ev.slack) and not any(ev.overload)
 
 
@@ -61,9 +63,14 @@ def test_invalid_samples():
 
 
 def test_no_null_direction():
-    """(−25°,−25°) 属于无全正预紧方向的姿态：preload=NaN 但 τ 正常。"""
-    lo = math.radians(RANGE_DEG[ROLL][0])
-    ev = tension_evaluate([1.0, 2.0, 3.0], 10.0, make_cfg(), lo, lo)
+    """无全正预紧方向的姿态：preload=NaN 但 τ 正常。
+
+    2026-12-08 切 V3 后，原用的 (−25°,−25°) 在 V3 下**有**零空间
+    （V3 的可达域比 1.0 大：工作区内 64/70 个位姿都有全正 n̂）。
+    V3 下第一个无零空间的位姿是 (−3°, +45°)（pitch 顶到上限）。
+    """
+    ev = tension_evaluate([1.0, 2.0, 3.0], 10.0, make_cfg(),
+                          math.radians(-3.0), math.radians(45.0))
     assert math.isnan(ev.preload_n)
     assert math.isfinite(ev.tau_roll_nm)
     assert math.isfinite(ev.tau_pitch_nm)

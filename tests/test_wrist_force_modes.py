@@ -137,14 +137,16 @@ class TestTightAsPerCableTargets:
             assert abs(sum(row[i] * fd[i] for i in range(3))) < 1e-12
 
     def test_c3_error_is_seen(self):
-        """(−18,0)：n̂₃=0.017，C3 比目标紧 2.8 N。
+        """V3 几何下 C3 权重最小的位姿：C3 比目标紧 2.8 N，能被看见并纠回。
 
-        旧结构：被 n̂₃ 压成 0.045 N < 死区 → 一动不动（盲区）。
-        新结构：这就是 C3 自己的 2.8 N 误差 → 50 拍内纠回 0.1 N 以内。
+        2026-12-08 切 V3 后：1.0 用的 (−18,0) 位姿在 V3 下 n̂₃=0.346（不再是小权重），
+        原「盲区」场景已不存在（V3 全工作区扫下来 min n̂₃ ≈ 0.15）。
+        本测试改为在 V3 下**权重最小的位姿**验证同一件事：C3 的误差必须能
+        传到 trim 上并纠回 0.1 N 以内（而不是被预紧方向压没）。
         """
-        n = positive_null_direction(math.radians(-18.0), 0.0)
+        n = positive_null_direction(math.radians(-30.0), math.radians(30.0))
         assert n is not None
-        assert n[2] < 0.05                       # 该位姿 C3 权重极小
+        assert n[2] < 0.20                      # 该位姿 C3 权重最小（V3 实测 ≈0.15）
         fd = [5.0 * v for v in n]
         p = WristTensionParams(f_target=tuple(fd), kp=10.0, ki=20.0,
                                trim_sign=(1.0, 1.0, 1.0), max_trim=5000.0,
