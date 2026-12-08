@@ -20,6 +20,13 @@ roll 三段用 θr 求值、pitch 三段用 θp；R = [[roll 行],[pitch 行]] �
 from __future__ import annotations
 
 import math
+import sys
+from pathlib import Path
+
+# ---- V3 几何源（2026-12-08 切换）----
+# 2026-12-08 晚间：源文件已收进仓库 models/wrist_r_v3.py（原先引仓库外的
+# wrist_2.0_腕部采集/... ，别人 clone 后 import 失败）。纯函数、只用标准库。
+from models import wrist_r_v3 as _v3  # noqa: E402
 
 ROLL = 0
 PITCH = 1
@@ -88,20 +95,37 @@ def _axis_in_range(axis: int, theta_rad: float) -> bool:
 
 
 def wrist_eval(roll_rad: float, pitch_rad: float) -> WristModelOut:
-    """一次求值 6 段：R 矩阵 + 段长 + 诊断标志。输入 rad，输出 m。
+    """一次求值：R 矩阵 + 绳长 + 诊断标志。输入 rad，输出 m。
 
-    math_valid=False 时 r_m/s_m 内容不可用（调用方必须检查，不得沿用旧帧语义
-    由调用方保证）。越界角度仍给出数学结果（离线可核对），angle_in_range=False。
+    **2026-12-08：几何切到 V3 模型**（`wrist_2.0_腕部采集/腕部R矩阵计算/
+    wrist_r_v3.py`，电机盒(3).f3z）。V3 直接给出「总绳长 + 2×3 有符号力臂」，
+    不再有"每段只跨一个关节"的串联假设。
+
+    s_m 的兼容拆分（与 2.0 一致）：`s_m[ROLL][i] = 总长`、`s_m[PITCH][i] = 0`，
+    两者相加 = 总长。调用方**逐轴使用 s_m 的地方必须改读总长**
+    （例如分轴前馈；已知问题，见 tests）。
+
+    math_valid=False 时 r_m/s_m 内容不可用（调用方必须检查）。
+    越界角度仍给出数学结果（离线可核对），angle_in_range=False。
     """
     out = WristModelOut()
     valid = True
-    for axis, theta in ((ROLL, roll_rad), (PITCH, pitch_rad)):
-        for cable in range(N_CABLES):
-            s, r = _segment_length_and_arm(theta, axis, cable)
-            out.s_m[axis][cable] = s
-            out.r_m[axis][cable] = r
-            if (not math.isfinite(s)) or (not math.isfinite(r)) or s <= NUMERICAL_MIN_LENGTH_M:
+    try:
+        st = _v3.evaluate_rad(roll_rad, pitch_rad)
+    except (ValueError, TypeError):
+        out.math_valid = False
+        return out
+    lengths_mm, r_m = st.lengths_mm, st.r_m
+    for cable in range(N_CABLES):
+        total = lengths_mm[cable] * 1e-3          # mm -> m
+        out.s_m[ROLL][cable] = total              # 总长记在 ROLL 行（2.0 约定）
+        out.s_m[PITCH][cable] = 0.0
+        for axis in (ROLL, PITCH):
+            out.r_m[axis][cable] = r_m[axis][cable]
+            if not math.isfinite(out.r_m[axis][cable]):
                 valid = False
+        if (not math.isfinite(total)) or total <= NUMERICAL_MIN_LENGTH_M:
+            valid = False
     out.math_valid = valid
     out.angle_in_range = _axis_in_range(ROLL, roll_rad) and _axis_in_range(PITCH, pitch_rad)
     out.low_pitch_zone = pitch_rad <= math.radians(LOW_PITCH_LIMIT_DEG)
