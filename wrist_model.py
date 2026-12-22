@@ -1,21 +1,51 @@
-"""绳驱二轴腕部几何核心 —— H7 包 wrist_r.c 的 Python 镜像（纯函数，无状态）。
+"""绳驱二轴腕部几何核心：θ → (总绳长 L[3], 力臂 R[2][3])，纯函数，无状态。
 
-无 Qt / 串口 / 全局可变状态 / 动态分配；STM32 侧直接复用 H7 包
-src/wrist_r.c + src/wrist_default_model.c（本模块是其数学镜像，用于
-PC 侧闭环与离线对拍，两者以同一组常数为基准）。
+无 Qt / 串口 / 全局可变状态 / 动态分配。
 
-公式（算法说明.md 固件稳定投影式，与解析式 (22)(23) 等价）：
-    v'1 = v1·cosθ − v2·sinθ
-    v'2 = v1·sinθ + v2·cosθ
-    d1 = v'1 − u1,  d2 = v'2 − u2
-    s  = √(d1² + d2² + h²)          段长，m
-    r  = (d1·v'2 − d2·v'1) / s      有效力臂 = −dl/dθ，m（rad 求导，SI 无量纲）
+## 现在的几何是 V4（2026-12-09 切换）
 
-roll 三段用 θr 求值、pitch 三段用 θp；R = [[roll 行],[pitch 行]] × [C1,C2,C3]。
-输入 rad；张力 N × R(m) → 关节力矩 N·m。
+`wrist_eval()` 直接转调 `models/wrist_r_v4.evaluate_rad()`，**不再**用本文件里的
+"串联解耦投影式"。V4 把每根绳拆成 8 个端点、7 段，每点按所属刚体（BASE/RING/PALM）
+变换，段长逐段勾股求和、力臂逐段链式求导：
 
-对应 C 结构（H7 包 wrist_r.h，已存在，勿重复实现）：
+    d   = p_right − p_left
+    L_i = Σ |d|
+    R_ji = −∂L_i/∂q_j = −Σ d·(∂d_right/∂q_j − ∂d_left/∂q_j) / |d|
+
+同一刚体内的段 `∂d/∂q = 0`（整段平移），只有跨刚体的段贡献力臂。
+
+**为什么要换**：旧模型假设"roll 段只随 θ_r、pitch 段只随 θ_p"（`l_i = s_i^(r)+s_i^(p)`），
+在 V4 的真实走线下（C1 过合线盘、C2/C3 过上导向）这个假设不成立 —— 一条绳会同时
+经过两个刚体。所以 V4 直接给总长，不再拆轴。
+
+## `s_m` 的兼容拆分（重要，容易踩）
+
+V4 只给**总长**，但下游有代码按"分轴"读。约定：
+
+    s_m[ROLL][i]  = 总长 L_i        ← 唯一有值的一行
+    s_m[PITCH][i] = 0.0             ← 恒为 0
+
+所以 `s_m[ROLL][i] + s_m[PITCH][i]` 仍然等于总长（旧代码常这么写，恰好还好使），
+但**单独读 `s_m[PITCH]` 会静默得到 0** —— 分轴前馈会失效。
+`wrist_control_law` 里的分轴前馈已按"单轴走到目标、另一轴保持反馈"重算总长差来规避。
+
+## 单位与方向
+
+输入 rad，输出 m；`τ = R·f` 里 f 用 N → τ 得 N·m。
+`R ≡ r_m = −∂L/∂θ`（**带负号**），配 `τ = R f` 才是正号；有限差分已验证。
+θ=0 时 V4 的 R 与所有 1.0/2.0 文档里的数值都不同（见 docs/公式总表 A4）。
+
+## 本文件里剩下的旧几何
+
+`SEG_PROJ_M` / `_segment_length_and_arm` 是 1.0/2.0 时代的串联解耦常数与单段求值，
+**控制路径已不经过它们**，只留给出讲解图的老脚本。别照着它们写新公式。
+
+## 对应 C 结构
+
     wrist_compute_R_rad(&ctx, roll_rad, pitch_rad, &state)  → state.R_m[2][3]
+
+⚠ C 侧（H7 包 `wrist_r.c`）是否已同步到 V4 走线，**需单独核对**；本模块的
+V4 实现是 Python 侧事实源。
 """
 from __future__ import annotations
 
@@ -23,17 +53,21 @@ import math
 import sys
 from pathlib import Path
 
-# ---- V3 几何源（2026-12-08 切换）----
-# 2026-12-08 晚间：源文件已收进仓库 models/wrist_r_v3.py（原先引仓库外的
-# wrist_2.0_腕部采集/... ，别人 clone 后 import 失败）。纯函数、只用标准库。
-from models import wrist_r_v3 as _v3  # noqa: E402
+# ---- V4 几何源（2026-12-09 切换）----
+# C1 走电机盒(2) 合线盘、C2/C3 走电机盒(3) 导向；默认对换前侧两处出绳点
+# （原 V3 安装传 swapped_exits=False）。纯函数、只用标准库。
+from models import wrist_r_v4 as _v4  # noqa: E402
 
 ROLL = 0
 PITCH = 1
 N_CABLES = 3
 
-# 每段五个几何投影数 (u1, u2, v1, v2, h)，单位 m。行=轴(ROLL/PITCH)，列=绳(C1/C2/C3)。
-# 来源：H7 包 src/wrist_default_model.c（由 data/geometry_source.json 自动生成，
+# ⚠ **V4 之后这张表不再是控制用的几何**：`wrist_eval` 走 `models/wrist_r_v4.py` 的
+# 多刚体逐段求和，不再读这里。本表是 1.0/2.0 时代的"串联解耦"投影常数
+# (u1,u2,v1,v2,h)，现在只剩两个用途：
+#   ① `tools/gen_arm_explain.py` 出讲解图（画的是老模型，别拿它算控制量）；
+#   ② `_segment_length_and_arm` 这个**已无人调用**的保留函数（见其注释）。
+# 来源：H7 包 src/wrist_default_model.c（由 data/geometry_source.json 生成，
 # geometry source_sha256=952e9c40…，C2/C3 P03/P04 已修正版，未经实机标定）。
 # 禁止手改数值：几何变更须改 geometry_source.json 后由 tools/generate_model.py
 # 重新生成，并重跑网格对拍测试。
@@ -64,7 +98,16 @@ _POSITIVE_NULL_EPS = 1e-6
 
 
 def _segment_length_and_arm(theta_rad: float, axis: int, cable: int) -> tuple[float, float]:
-    """单段求值：返回 (s 段长 m, r 有效力臂 m)。axis∈{ROLL,PITCH}，cable∈0..2。"""
+    """【保留但无人调用】1.0/2.0 的"单段"求值：返回 (段长 m, 有效力臂 m)。
+
+    axis∈{ROLL,PITCH}、cable∈0..2。用 `SEG_PROJ_M` 的五个投影数，按
+        v' = R(θ)·v,  d = v'−u,  s = √(d1²+d2²+h²),  r = (d1·v'2−d2·v'1)/s
+    算单段。**V4 几何不分"每段只跨一个关节"**，控制路径已改走
+    `models/wrist_r_v4.evaluate_rad`（一次给总长 + 2×3 有符号力臂）。
+
+    留着的唯一原因：有脚本/测试按名字引用它做历史对照（`_check_len_1deg.py`
+    还独立抄了一份来防"同源错觉"）。**新代码不要调用**。
+    """
     u1, u2, v1, v2, h = SEG_PROJ_M[axis][cable]
     c = math.cos(theta_rad)
     sn = math.sin(theta_rad)
@@ -97,11 +140,11 @@ def _axis_in_range(axis: int, theta_rad: float) -> bool:
 def wrist_eval(roll_rad: float, pitch_rad: float) -> WristModelOut:
     """一次求值：R 矩阵 + 绳长 + 诊断标志。输入 rad，输出 m。
 
-    **2026-12-08：几何切到 V3 模型**（`wrist_2.0_腕部采集/腕部R矩阵计算/
-    wrist_r_v3.py`，电机盒(3).f3z）。V3 直接给出「总绳长 + 2×3 有符号力臂」，
-    不再有"每段只跨一个关节"的串联假设。
+    **2026-12-09：几何切到 V4 模型**（`models/wrist_r_v4.py`）。
+    C1 走电机盒(2) 合线盘、C2/C3 走电机盒(3) 导向。V4 直接给出
+    「总绳长 + 2×3 有符号力臂」，不再有"每段只跨一个关节"的串联假设。
 
-    s_m 的兼容拆分（与 2.0 一致）：`s_m[ROLL][i] = 总长`、`s_m[PITCH][i] = 0`，
+    s_m 的兼容拆分：`s_m[ROLL][i] = 总长`、`s_m[PITCH][i] = 0`，
     两者相加 = 总长。调用方**逐轴使用 s_m 的地方必须改读总长**
     （例如分轴前馈；已知问题，见 tests）。
 
@@ -111,7 +154,7 @@ def wrist_eval(roll_rad: float, pitch_rad: float) -> WristModelOut:
     out = WristModelOut()
     valid = True
     try:
-        st = _v3.evaluate_rad(roll_rad, pitch_rad)
+        st = _v4.evaluate_rad(roll_rad, pitch_rad)
     except (ValueError, TypeError):
         out.math_valid = False
         return out
@@ -172,23 +215,17 @@ def positive_null_direction(roll_rad: float, pitch_rad: float,
 
 
 # ---------------------------------------------------------------- 力封闭可行域
-# 2026-11-23 重要澄清：**可行集不是矩形**。
-#   · 轴向实测边界（0.5° 步长扫 `positive_null_direction` 是否存在）：
-#         roll  ∈ [−18.0°, +14.5°]
-#         pitch ∈ [−25.5°, +33.5°]
-#     但`(roll=−18, pitch=−25.5)` 这种"角点"是**不可行**的 —— 可行集是曲边区域。
-#   · 因此这里区分两个量：
-#       `FORCE_CLOSURE_*_DEG`          = **内接矩形**（四角都可行）→ `clamp_force_closure` 用
-#       `FORCE_CLOSURE_ENVELOPE_*_DEG` = **轴向包络**（只用于提示文案，别当矩形用）
+# 2026-12-09 实测（V4 几何）：**整个工作域都有全正零空间方向** ——
+#   轴线扫描 roll ≈ −105°…+85°、pitch ≈ −40°…+85° 才出现无解，
+#   而 `RANGE_DEG`（roll ±25、pitch −25…+45）全部可行，四角也全可行。
+# 因此这里的"内接矩形"直接取工作域本身；包络取实测轴线边界用于提示文案。
 #
 # **2026-11-23 起控制路径不再钳制**：`_force_geo` 用**真实位姿**求 n̂，求不到就
-# 如实报"该位姿力封闭失败"。因为钳制＝拿另一个姿态的 R/n̂ 算真实机器，现场后果是
-# "某根绳被单独收到 f_max 还在收"（用户腕常停 roll=−18.2°，旧盒把它判成越界 3.2°）。
-# 内接矩形保留给"显示/兜底钳制"这类非控制用途。
-FORCE_CLOSURE_ROLL_DEG = (-15.0, 10.0)
-FORCE_CLOSURE_PITCH_DEG = (-25.0, 30.0)
-FORCE_CLOSURE_ENVELOPE_ROLL_DEG = (-18.0, 14.5)
-FORCE_CLOSURE_ENVELOPE_PITCH_DEG = (-25.5, 33.5)
+# 如实报"该位姿力封闭失败"。内接矩形只保留给"显示/兜底钳制"这类非控制用途。
+FORCE_CLOSURE_ROLL_DEG = (-25.0, 25.0)
+FORCE_CLOSURE_PITCH_DEG = (-25.0, 45.0)
+FORCE_CLOSURE_ENVELOPE_ROLL_DEG = (-105.0, 85.0)
+FORCE_CLOSURE_ENVELOPE_PITCH_DEG = (-40.0, 85.0)
 
 
 def clamp_force_closure(roll_rad: float, pitch_rad: float
