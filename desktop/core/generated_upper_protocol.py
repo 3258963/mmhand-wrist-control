@@ -15,6 +15,7 @@ P4_TIMESTAMP_BYTES = 4
 ENCODER_COUNT = 21
 MOTOR_COUNT = 30
 ENCODER_RAW_MODULO = 16384
+SERVO_REGISTER_READ_MAX_BYTES = 8
 
 # P4 -> Desktop 包类型。
 PACKET_TYPE_SENSOR = 0x01  # 21 关节映射角
@@ -39,6 +40,7 @@ PACKET_TYPE_SAFETY_EVENT = 0x16  # 去重后的结构化安全规则事件
 PACKET_TYPE_MULTITURN_RESTORE_RESULT = 0x17  # 桌面 JSON 多圈恢复异步最终结果
 PACKET_TYPE_CONTROL_TRACE = 0x18  # 同一控制周期的目标角、反馈角、舵机CMD和下位机时间
 PACKET_TYPE_CONTROL_TRACE_DETAIL = 0x19  # 控制跟踪舵机详情分片，携带起始通道和通道数
+PACKET_TYPE_SERVO_REGISTER = 0x1A  # 舵机寄存器只读快照（电机号、起始地址、长度、字节）
 
 # Desktop -> P4 命令。
 CMD_CALIBRATE = 0xCA  # 按当前 active scope 启动自动标定
@@ -66,6 +68,7 @@ CMD_STATE_SYNC_REQUEST = 0xED  # 按位请求静态状态、标定快照、路�
 CMD_TASK_DIAG_SUBSCRIBE = 0xEE  # 打开或关闭 RTOS 任务诊断按需上报
 CMD_CONTROL_TRACE_SUBSCRIBE = 0xEF  # 打开或关闭统一下位机时间的控制跟踪流
 CMD_UPLINK_MASK = 0xF0  # 设置周期上行数据使能掩码，逐位开关非安全类遥测流，0xFFFFFFFF 恢复全部
+CMD_SERVO_REGISTER_READ = 0xF1  # 只读舵机内存表诊断：电机号、起始地址、长度、读回字节，用于参数基线
 
 PROTO_ACK_STATUS_OK = 0  # 命令已同步执行成功
 PROTO_ACK_STATUS_UNSUPPORTED_MODE = 1  # 当前状态或 owner 不允许该命令
@@ -119,6 +122,7 @@ P4_TRAILING_TIMESTAMP_PACKET_TYPES = frozenset({
     PACKET_TYPE_MULTITURN_RESTORE_RESULT,
     PACKET_TYPE_CONTROL_TRACE,
     PACKET_TYPE_CONTROL_TRACE_DETAIL,
+    PACKET_TYPE_SERVO_REGISTER,
 })
 
 # 固定下行 payload 长度，不包含命令字。
@@ -148,4 +152,5 @@ COMMAND_PAYLOAD_LENGTHS = {
     CMD_TASK_DIAG_SUBSCRIBE: 1,
     CMD_CONTROL_TRACE_SUBSCRIBE: 1,
     CMD_UPLINK_MASK: 4,
+    CMD_SERVO_REGISTER_READ: 3,
 }

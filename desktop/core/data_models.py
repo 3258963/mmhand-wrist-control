@@ -643,6 +643,16 @@ class HandModel:
     # 伺服过载保护锁存状态（来自 PACKET_TYPE_FAULT_STATUS，按 motor channel 位图映射）
     servo_overload_fault: List[bool] = field(default_factory=lambda: [False] * MOTOR_COUNT)
     servo_overload_trigger_load: List[Optional[int]] = field(default_factory=lambda: [None] * MOTOR_COUNT)
+    # 65 号 Present Hardware Status 位图：BIT0 电压 / BIT1 磁编码 / BIT2 温度 /
+    # BIT3 电流 / BIT5 负载。0 表示该帧舵机自检正常。
+    servo_hardware_status: List[int] = field(default_factory=lambda: [0] * MOTOR_COUNT)
+    # 0xF1 只读寄存器诊断的最近一次回执；仅在人工核对基线时使用。
+    has_servo_register_data: bool = False
+    servo_register_motor: int = 0
+    servo_register_addr: int = 0
+    servo_register_len: int = 0
+    servo_register_status: int = 0
+    servo_register_data: bytes = b""
 
     @property
     def angles(self) -> List[float]:
@@ -742,6 +752,13 @@ class HandModel:
         self.servo_telem_online = list(other.servo_telem_online)
         self.servo_overload_fault = list(other.servo_overload_fault)
         self.servo_overload_trigger_load = list(getattr(other, "servo_overload_trigger_load", [None] * MOTOR_COUNT))
+        self.servo_hardware_status = list(getattr(other, "servo_hardware_status", [0] * MOTOR_COUNT))
+        self.has_servo_register_data = bool(getattr(other, "has_servo_register_data", False))
+        self.servo_register_motor = int(getattr(other, "servo_register_motor", 0))
+        self.servo_register_addr = int(getattr(other, "servo_register_addr", 0))
+        self.servo_register_len = int(getattr(other, "servo_register_len", 0))
+        self.servo_register_status = int(getattr(other, "servo_register_status", 0))
+        self.servo_register_data = bytes(getattr(other, "servo_register_data", b""))
         # 复制数据有效性标志
         self.has_sensor_data = bool(other.has_sensor_data)
         self.has_encoder_raw_data = bool(getattr(other, "has_encoder_raw_data", False))

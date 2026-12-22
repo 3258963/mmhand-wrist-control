@@ -793,6 +793,60 @@ static uint32_t cacheServoPowerLossSnapshots(
  * 硬件 turn0 成功后立即提交 RAM 状态与结果 token；上位机收到结果后会同步
  * 失效对应 Auto/LUT，并把新的 raw/ABS 锚点写入 JSON；处理完成不依赖后台持久化任务。
  */
+/**
+ * 执行一次上位机发起的只读寄存器诊断。
+ *
+ * 与 Reset Zero 不同，本事务不改舵机任何状态：只发一条 READ 指令，
+ * 因此不需要控制关闭门禁，也不刷新反馈新鲜度宽限期。请求 token 由
+ * HostCommTask 递增；本任务独占舵机总线，读完后回填 result token。
+ */
+static void processServoRegisterReadRequest(SystemRuntimeContext* sharedData,
+                                            uint32_t* lastRequestToken)
+{
+    if (!sharedData || !lastRequestToken) {
+        return;
+    }
+    const uint32_t token =
+        sharedAtomicLoad(&sharedData->servo_reg_read_request_token);
+    if (token == 0 || token == *lastRequestToken) {
+        return;
+    }
+    *lastRequestToken = token;
+
+    const uint8_t motor = sharedAtomicLoad(&sharedData->servo_reg_read_motor);
+    const uint8_t addr = sharedAtomicLoad(&sharedData->servo_reg_read_addr);
+    const uint8_t len = sharedAtomicLoad(&sharedData->servo_reg_read_len);
+    uint8_t data[SERVO_REGISTER_READ_MAX_BYTES] = {0};
+    uint8_t status = 1;
+
+    ServoRoute route;
+    if (motor < SERVO_TOTAL_NUM && len > 0 &&
+        len <= SERVO_REGISTER_READ_MAX_BYTES &&
+        (uint16_t)addr + (uint16_t)len <=
+            mmhand::config::servo::kServoRegisterAddressLimit &&
+        servoRouteTable().resolveControllable(motor, &route)) {
+        FeetechServoDriver* driver =
+            servoBusRegistry().driver(route.busIndex);
+        if (driver && driver->readRegisters(route.servoId, addr, len, data)) {
+            status = 0;
+        }
+    }
+
+    {
+        SharedSafetyGuard guard;
+        memcpy(sharedData->servo_reg_read_data, data, sizeof(data));
+        sharedAtomicStore(&sharedData->servo_reg_read_status, status);
+    }
+    sharedAtomicStore(&sharedData->servo_reg_read_result_token, token);
+    FW_LOG_INFO_PRINTF(
+        "[SERVO REGREAD] M%02u addr=%u len=%u status=%u token=%lu\r\n",
+        (unsigned)motor,
+        (unsigned)addr,
+        (unsigned)len,
+        (unsigned)status,
+        (unsigned long)token);
+}
+
 static void processServoResetZeroRequest(SystemRuntimeContext* sharedData,
                                          uint32_t* lastRequestToken)
 {
@@ -890,6 +944,7 @@ struct ServoRuntimeContext {
     uint32_t lastRestoreToken;
     uint32_t lastCalibrationTrustToken;
     uint32_t lastServoResetZeroToken;
+    uint32_t lastServoRegisterReadToken; ///< 已执行的只读寄存器诊断代际。
     uint32_t feedbackFreshnessGraceUntilMs; ///< Reset Zero 后暂停 stale 判定的截止时刻。
     bool calibrationMotionWasActive; ///< 用于在标定退出后恢复一次全量反馈宽限期。
     uint32_t lastLoopStartMs;
@@ -923,6 +978,8 @@ bool initServoBusService(SystemRuntimeContext* sharedData, uint32_t nowMs)
         sharedAtomicLoad(&sharedData->calibration_trust_request_token);
     g_servoRuntime.lastServoResetZeroToken =
         sharedAtomicLoad(&sharedData->servo_reset_zero_request_token);
+    g_servoRuntime.lastServoRegisterReadToken =
+        sharedAtomicLoad(&sharedData->servo_reg_read_request_token);
     g_servoRuntime.onlineRecovery.activeChannel = 0xFF;
     FW_LOG_INFO_PRINTLN("[SERVO RECOVERY] waiting for desktop JSON restore");
 
@@ -949,6 +1006,7 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
     auto& lastRestoreToken = runtime.lastRestoreToken;
     auto& lastCalibrationTrustToken = runtime.lastCalibrationTrustToken;
     auto& lastServoResetZeroToken = runtime.lastServoResetZeroToken;
+    auto& lastServoRegisterReadToken = runtime.lastServoRegisterReadToken;
     auto& lastLoopStartMs = runtime.lastLoopStartMs;
     auto& queueDropTotal = runtime.queueDropTotal;
     auto& lastQueueDropLogMs = runtime.lastQueueDropLogMs;
@@ -1186,6 +1244,9 @@ bool stepServoBusService(SystemRuntimeContext* sharedData,
         const uint32_t resetZeroTokenBefore = lastServoResetZeroToken;
         if (!hostRestoreStepped) {
             processServoResetZeroRequest(sharedData, &lastServoResetZeroToken);
+            // 只读诊断放在所有状态变更事务之后：它不写舵机，只借一次 READ 事务。
+            processServoRegisterReadRequest(sharedData,
+                                            &lastServoRegisterReadToken);
         }
         if (lastServoResetZeroToken != resetZeroTokenBefore) {
             // Reset Zero 会暂时阻塞本任务；从事务真正结束的时刻重新计算宽限期。

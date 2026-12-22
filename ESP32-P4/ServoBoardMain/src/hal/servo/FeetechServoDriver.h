@@ -48,6 +48,11 @@ struct ServoFeedbackInternal {
     int16_t current;     ///< ST3215 Present Current 原始值。
     uint8_t voltage;     ///< ST3215 Present Voltage 原始值。
     uint8_t temperature; ///< 摄氏温度。
+    // 65 号 Hardware Error Status 位图：BIT0 电压、BIT1 磁编码、BIT2 温度、
+    // BIT3 电流、BIT5 负载。0 表示硬件自检正常。仅在 15 字节扩展反馈中可用。
+    uint8_t hardwareStatus;
+    bool hardwareStatusValid; ///< 最近一帧是否读取过 65 号状态。
+    uint8_t moving; ///< 66 号 Moving Status：1 表示正在运动。
     // 当前舵机上电会话中的硬件多圈坐标；舵机独立掉电后可能退回单圈 raw。
     int32_t absolutePosition;
     // 将当前硬件坐标映射到 P4 恢复的逻辑多圈坐标：
@@ -450,13 +455,21 @@ public:
                 const int16_t current = _syncReadIncludeCurrent
                     ? decodeSigned(rxBuf[13], rxBuf[14])
                     : _feedback[id].current;
+                // 15 字节扩展帧同时携带 65 号硬件状态与 66 号移动标志；
+                // 8 字节短帧只覆盖 56..63，不允许用 0 覆盖已知状态。
+                const int16_t hardwareStatus =
+                    _syncReadIncludeCurrent ? (int16_t)rxBuf[9] : -1;
+                const uint8_t moving =
+                    _syncReadIncludeCurrent ? rxBuf[10] : 0;
                 recordFeedbackSuccess(id,
                                       decodeSigned(rxBuf[0], rxBuf[1]),
                                       decodeSigned(rxBuf[2], rxBuf[3]),
                                       decodeServoLoad(rxBuf[4], rxBuf[5]),
                                       current,
                                       rxBuf[6],
-                                      rxBuf[7]);
+                                      rxBuf[7],
+                                      hardwareStatus,
+                                      moving);
                 successCount++;
             } else {
                 markReadFailure(id);
@@ -519,8 +532,47 @@ public:
                               (int16_t)_sms.ReadLoad(-1),
                               (int16_t)_sms.ReadCurrent(-1),
                               (uint8_t)_sms.ReadVoltage(-1),
-                              (uint8_t)_sms.ReadTemper(-1));
+                              (uint8_t)_sms.ReadTemper(-1),
+                              // FeedBack() 从 56 号起读 15 字节，其中缓存下标 9 = 65 号硬件状态、
+                              // 下标 10 = 66 号移动标志，单播探测也能拿到完整故障位图。
+                              (int16_t)_sms.ReadCachedByte(SMS_STS_HARDWARE_STATUS),
+                              (uint8_t)_sms.ReadCachedByte(SMS_STS_MOVING));
         return true;
+    }
+
+    /** 返回最近一帧 65 号硬件状态位图；尚未读到扩展反馈时返回 0。 */
+    uint8_t getHardwareStatus(uint8_t id) const
+    {
+        return id <= MAX_SERVO_ID ? _feedback[id].hardwareStatus : 0;
+    }
+
+    /** 表示 65 号硬件状态是否已经有有效读数（只有 15 字节扩展帧才更新）。 */
+    bool hasHardwareStatus(uint8_t id) const
+    {
+        return id <= MAX_SERVO_ID && _feedback[id].hardwareStatusValid;
+    }
+
+    /** 返回 66 号移动标志；0 表示已到位或未更新目标。 */
+    uint8_t getMoving(uint8_t id) const
+    {
+        return id <= MAX_SERVO_ID ? _feedback[id].moving : 0;
+    }
+
+    /**
+     * 只读访问舵机内存表任意地址，供上位机读取基线参数。
+     *
+     * 只允许读：写 EEPROM/SRAM 会让舵机行为脱离本项目的安全边界，
+     * 现有固件刻意不提供写通道。addr/len 必须落在 [0, 0x47] 内。
+     */
+    bool readRegisters(uint8_t id, uint8_t addr, uint8_t len, uint8_t* out)
+    {
+        if (!_serial || id > MAX_SERVO_ID || !out || len == 0 ||
+            len > SERVO_REGISTER_READ_MAX_BYTES ||
+            (uint16_t)addr + (uint16_t)len >
+                mmhand::config::servo::kServoRegisterAddressLimit) {
+            return false;
+        }
+        return _sms.Read(id, addr, out, len) == (int)len;
     }
 
     /** 返回 0..4095 hardware raw；非法 ID 返回 -1。 */
@@ -916,14 +968,17 @@ private:
         return ServoMultiTurnConfigResult::Failed;
     }
 
-    /** 合并一帧有效反馈，并执行上线去抖和掉电前可信快照更新。 */
+    /** 合并一帧有效反馈，并执行上线去抖和掉电前可信快照更新。
+     *  hardwareStatus 为 65 号位图，传 -1 表示本帧未读到（8 字节短反馈）。 */
     void recordFeedbackSuccess(uint8_t id,
                                int16_t rawPos,
                                int16_t speed,
                                int16_t load,
                                int16_t current,
                                uint8_t voltage,
-                               uint8_t temperature)
+                               uint8_t temperature,
+                               int16_t hardwareStatus = -1,
+                               uint8_t moving = 0)
     {
         ServoFeedbackInternal& fb = _feedback[id];
         const bool wasOnline = fb.online;
@@ -933,6 +988,11 @@ private:
         fb.current = current;
         fb.voltage = voltage;
         fb.temperature = temperature;
+        if (hardwareStatus >= 0) {
+            fb.hardwareStatus = (uint8_t)hardwareStatus;
+            fb.hardwareStatusValid = true;
+            fb.moving = moving;
+        }
         fb.missedReadCount = 0;
         if (fb.successfulReadCount < kOnlineConfirmReads) {
             fb.successfulReadCount++;

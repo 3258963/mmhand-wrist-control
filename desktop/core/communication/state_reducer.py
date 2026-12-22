@@ -239,12 +239,14 @@ class StateReducer:
             elif packet_kind == "fault_status":
                 parsed_fault = owner._parse_protocol_payload("parse_fault_status_packet", payload)
                 if parsed_fault is not None:
-                    fault_bitmap, trigger_loads = parsed_fault
+                    fault_bitmap, trigger_loads, hardware_status = parsed_fault
                     for i in range(MOTOR_COUNT):
                         faulted = ((fault_bitmap >> i) & 0x01) != 0
                         model.servo_overload_fault[i] = faulted
                         if i < len(trigger_loads):
                             model.servo_overload_trigger_load[i] = trigger_loads[i] if faulted else None
+                        if i < len(hardware_status):
+                            model.servo_hardware_status[i] = int(hardware_status[i])
                     model.has_fault_status_data = True
                     model.fault_status_last_rx_ts = time.time()
                     emitted = True
@@ -437,6 +439,21 @@ class StateReducer:
                         model.calib_status = "FAILED"
                     elif calib_status == 4:
                         model.calib_status = "WARN"
+                    emitted = True
+
+            # 只读寄存器诊断回执：仅用于人工基线核对，不进周期遥测通路。
+            elif packet_kind == "servo_register":
+                parsed = owner._parse_protocol_payload(
+                    "parse_servo_register_packet", payload
+                )
+                if parsed is not None:
+                    motor, addr, length, status, data = parsed
+                    model.servo_register_motor = int(motor)
+                    model.servo_register_addr = int(addr)
+                    model.servo_register_len = int(length)
+                    model.servo_register_status = int(status)
+                    model.servo_register_data = bytes(data)
+                    model.has_servo_register_data = True
                     emitted = True
 
             # 固件/结构指纹用于运行数据复现，通信层只保存原值，不判断产品兼容性。

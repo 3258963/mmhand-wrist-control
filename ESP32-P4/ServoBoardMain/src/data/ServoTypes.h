@@ -36,8 +36,16 @@ struct ServoTelemetryData_t {
     uint32_t loadSampleMs[SERVO_TOTAL_NUM]; ///< 各电机最近一次成功读取负载的时间。
     // ST3215 Present Current 原始有符号读数，物理单位由上位机解释。
     int16_t current[SERVO_TOTAL_NUM];
-    uint8_t voltage[SERVO_TOTAL_NUM];     ///< Present Voltage 原始值。
+    uint8_t voltage[SERVO_TOTAL_NUM];     ///< Present Voltage 原始值，单位 0.1 V。
     uint8_t temperature[SERVO_TOTAL_NUM]; ///< Present Temperature，单位摄氏度。
+    /**
+     * 65 号 Present Hardware Status 位图：BIT0 电压、BIT1 磁编码、BIT2 温度、
+     * BIT3 电流、BIT5 负载。0 表示该帧自检正常，非 0 由上位机决定是否告警。
+     */
+    uint8_t hardwareStatus[SERVO_TOTAL_NUM];
+    ///< 每路 65 号状态是否已有有效读数（只有 15 字节扩展反馈才更新）。
+    uint8_t hardwareStatusValid[SERVO_TOTAL_NUM];
+    uint8_t moving[SERVO_TOTAL_NUM]; ///< 66 号移动标志：1 运动中，0 已到位。
     uint8_t onlineStatus[SERVO_TOTAL_NUM]; ///< 遥测字段对应舵机在线标志。
     uint32_t timestamp;                    ///< 完整遥测快照发布时间。
     ServoFeedbackCycleMeta_t cycle; ///< 与位置/raw共享的同轮采样标识。

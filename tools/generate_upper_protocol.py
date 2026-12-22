@@ -140,6 +140,7 @@ def _render_cpp(schema: dict) -> str:
         [
             f"inline constexpr size_t kSerialRxBufferSize = {int(schema['p4_runtime']['serial_rx_buffer_size'])};",
             f"inline constexpr int32_t kEncoderModulo = {int(dimensions['encoder_raw_modulo'])};",
+            f"inline constexpr size_t kServoRegisterReadMaxBytes = {int(dimensions['servo_register_read_max_bytes'])};",
             "",
             "/** 查询固定命令 payload 长度；未知命令返回 SIZE_MAX。 */",
             "inline constexpr size_t generatedCommandPayloadLength(uint8_t command)",
@@ -184,6 +185,7 @@ def _render_python(schema: dict) -> str:
         f"ENCODER_COUNT = {int(dimensions['encoder_count'])}",
         f"MOTOR_COUNT = {int(dimensions['motor_count'])}",
         f"ENCODER_RAW_MODULO = {int(dimensions['encoder_raw_modulo'])}",
+        f"SERVO_REGISTER_READ_MAX_BYTES = {int(dimensions['servo_register_read_max_bytes'])}",
         "",
         "# P4 -> Desktop 包类型。",
     ]

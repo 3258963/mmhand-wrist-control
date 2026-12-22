@@ -247,3 +247,13 @@ int SMS_STS::ServoMode(u8 ID)
 {
 	return writeByte(ID, SMS_STS_MODE, 0);		
 }
+
+//读取 FeedBack() 缓存中的原始内存表字节，addr 限定 56..69。
+int SMS_STS::ReadCachedByte(u8 addr)
+{
+	if(addr < SMS_STS_PRESENT_POSITION_L || addr > SMS_STS_PRESENT_CURRENT_H){
+		return -1;
+	}
+	return Mem[addr - SMS_STS_PRESENT_POSITION_L];
+}
+

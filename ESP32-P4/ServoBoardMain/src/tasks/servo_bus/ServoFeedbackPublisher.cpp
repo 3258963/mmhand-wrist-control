@@ -200,6 +200,10 @@ void publishFeedback(SystemRuntimeContext* sharedData,
             telemetryData.current[ch] = feedback.current;
             telemetryData.voltage[ch] = feedback.voltage;
             telemetryData.temperature[ch] = feedback.temperature;
+            telemetryData.hardwareStatus[ch] = feedback.hardwareStatus;
+            telemetryData.hardwareStatusValid[ch] =
+                feedback.hardwareStatusValid ? 1 : 0;
+            telemetryData.moving[ch] = feedback.moving;
             telemetryData.onlineStatus[ch] = 1;
 
             if (driver->isMultiTurnConfigured(id) &&

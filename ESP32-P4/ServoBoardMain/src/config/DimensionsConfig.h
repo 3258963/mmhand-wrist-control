@@ -17,6 +17,8 @@ inline constexpr uint8_t MAX_JOINT_ACTUATORS = 2;      ///< 一个关节最多�
 inline constexpr uint8_t NUM_BUSES = 4;                ///< 独立飞特 UART 总线数量。
 inline constexpr uint8_t MAX_SERVOS_PER_BUS = 12;      ///< 单条 BUS 允许参与控制的舵机硬上限。
 inline constexpr uint8_t MAX_SERVO_ID = 29;            ///< 当前产品接受 ID0..ID29，对应 M00..M29。
+/** 单条"读舵机寄存器"诊断命令最多一次读取的字节数。 */
+inline constexpr uint8_t SERVO_REGISTER_READ_MAX_BYTES = 8;
 
 inline constexpr uint8_t TACTILE_GROUP_NUM = 5;        ///< 五根手指对应的触觉组数。
 inline constexpr uint8_t TACTILE_SENSOR_PER_GROUP = 3; ///< 每根手指的触觉模组数。

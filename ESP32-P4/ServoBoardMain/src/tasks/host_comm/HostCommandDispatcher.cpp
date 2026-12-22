@@ -863,6 +863,41 @@ void dispatchHostCommand(SystemRuntimeContext* sharedData, const uint8_t* frame,
         return;
     }
 
+    if (cmd == CMD_SERVO_REGISTER_READ)
+    {
+        // 只读诊断：电机号、起始地址、长度。不检查系统状态，也不改动舵机。
+        const uint8_t motor = frame[1];
+        const uint8_t addr = frame[2];
+        const uint8_t len = frame[3];
+        const bool addrOk =
+            len > 0 && len <= SERVO_REGISTER_READ_MAX_BYTES &&
+            (uint16_t)addr + (uint16_t)len <=
+                mmhand::config::servo::kServoRegisterAddressLimit;
+        const uint32_t onlineMask =
+            sharedAtomicLoad(&sharedData->servo_online_bitmap);
+        uint8_t status = PROTO_ACK_STATUS_QUEUED;
+        if (motor >= SERVO_TOTAL_NUM || !addrOk ||
+            (onlineMask & (1UL << motor)) == 0) {
+            status = PROTO_ACK_STATUS_INVALID_DATA;
+        } else {
+            // 结果 token 追平请求 token 之前不允许覆盖，避免丢一次读回。
+            if (sharedAtomicLoad(&sharedData->servo_reg_read_result_token) ==
+                sharedAtomicLoad(&sharedData->servo_reg_read_request_token)) {
+                sharedAtomicStore(&sharedData->servo_reg_read_motor, motor);
+                sharedAtomicStore(&sharedData->servo_reg_read_addr, addr);
+                sharedAtomicStore(&sharedData->servo_reg_read_len, len);
+                sharedAtomicAddFetch(
+                    &sharedData->servo_reg_read_request_token, (uint32_t)1);
+            } else {
+                status = PROTO_ACK_STATUS_UNSUPPORTED_MODE;
+            }
+        }
+        sendProtoAckPacket(CMD_SERVO_REGISTER_READ,
+                           sharedData->system_state,
+                           status);
+        return;
+    }
+
     if (cmd == CMD_SERVO_RESET_ZERO)
     {
         const uint32_t requestedMask =

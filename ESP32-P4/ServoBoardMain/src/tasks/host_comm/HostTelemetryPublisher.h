@@ -46,6 +46,9 @@ bool sendServoRouteStatusPacket(SystemRuntimeContext* sharedData);
 bool sendSafetyEventPacket(const SafetyEventRecord& event,
                            uint32_t overflowCount);
 bool sendProductFingerprintPacket();
+/** 发送一条只读寄存器诊断结果：电机号、起始地址、长度、状态与读回字节。 */
+bool sendServoRegisterPacket(uint8_t motor, uint8_t addr, uint8_t len,
+                             uint8_t status, const uint8_t* data);
 
 } // namespace p4::host
 

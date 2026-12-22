@@ -41,6 +41,7 @@ inline constexpr uint8_t PACKET_TYPE_SAFETY_EVENT = 0x16; ///< 去重后的结�
 inline constexpr uint8_t PACKET_TYPE_MULTITURN_RESTORE_RESULT = 0x17; ///< 桌面 JSON 多圈恢复异步最终结果
 inline constexpr uint8_t PACKET_TYPE_CONTROL_TRACE = 0x18; ///< 同一控制周期的目标角、反馈角、舵机CMD和下位机时间
 inline constexpr uint8_t PACKET_TYPE_CONTROL_TRACE_DETAIL = 0x19; ///< 控制跟踪舵机详情分片，携带起始通道和通道数
+inline constexpr uint8_t PACKET_TYPE_SERVO_REGISTER = 0x1A; ///< 舵机寄存器只读快照（电机号、起始地址、长度、字节）
 
 // Desktop -> P4 命令及 ACK 状态。
 inline constexpr uint8_t CMD_CALIBRATE = 0xCA; ///< 按当前 active scope 启动自动标定
@@ -68,6 +69,7 @@ inline constexpr uint8_t CMD_STATE_SYNC_REQUEST = 0xED; ///< 按位请求静态�
 inline constexpr uint8_t CMD_TASK_DIAG_SUBSCRIBE = 0xEE; ///< 打开或关闭 RTOS 任务诊断按需上报
 inline constexpr uint8_t CMD_CONTROL_TRACE_SUBSCRIBE = 0xEF; ///< 打开或关闭统一下位机时间的控制跟踪流
 inline constexpr uint8_t CMD_UPLINK_MASK = 0xF0; ///< 设置周期上行数据使能掩码，逐位开关非安全类遥测流，0xFFFFFFFF 恢复全部
+inline constexpr uint8_t CMD_SERVO_REGISTER_READ = 0xF1; ///< 只读舵机内存表诊断：电机号、起始地址、长度、读回字节，用于参数基线
 inline constexpr uint8_t PROTO_ACK_STATUS_OK = 0; ///< 命令已同步执行成功
 inline constexpr uint8_t PROTO_ACK_STATUS_UNSUPPORTED_MODE = 1; ///< 当前状态或 owner 不允许该命令
 inline constexpr uint8_t PROTO_ACK_STATUS_QUEUED = 2; ///< 异步请求已入队，最终结果看状态包
@@ -114,6 +116,7 @@ inline constexpr size_t kControlTraceSubscribePayloadBytes = 1;
 inline constexpr size_t kUplinkMaskPayloadBytes = 4;
 inline constexpr size_t kSerialRxBufferSize = 1024;
 inline constexpr int32_t kEncoderModulo = 16384;
+inline constexpr size_t kServoRegisterReadMaxBytes = 8;
 
 /** 查询固定命令 payload 长度；未知命令返回 SIZE_MAX。 */
 inline constexpr size_t generatedCommandPayloadLength(uint8_t command)
@@ -144,6 +147,7 @@ inline constexpr size_t generatedCommandPayloadLength(uint8_t command)
         case CMD_TASK_DIAG_SUBSCRIBE: return kTaskDiagSubscribePayloadBytes;
         case CMD_CONTROL_TRACE_SUBSCRIBE: return kControlTraceSubscribePayloadBytes;
         case CMD_UPLINK_MASK: return kUplinkMaskPayloadBytes;
+        case CMD_SERVO_REGISTER_READ: return 3;
         default: return SIZE_MAX;
     }
 }

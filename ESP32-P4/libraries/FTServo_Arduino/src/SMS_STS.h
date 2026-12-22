@@ -48,6 +48,7 @@
 #define SMS_STS_PRESENT_LOAD_H 61
 #define SMS_STS_PRESENT_VOLTAGE 62
 #define SMS_STS_PRESENT_TEMPERATURE 63
+#define SMS_STS_HARDWARE_STATUS 65
 #define SMS_STS_MOVING 66
 #define SMS_STS_PRESENT_CURRENT_L 69
 #define SMS_STS_PRESENT_CURRENT_H 70
@@ -79,6 +80,8 @@ public:
 	int ReadTemper(int ID);//读温度
 	int ReadMove(int ID);//读移动状态
 	int ReadCurrent(int ID);//读电流
+	/** 读取最近一次 FeedBack() 缓存的原始内存字节；addr 限定 56..69。 */
+	int ReadCachedByte(u8 addr);//读缓存中的单个内存表字节
 private:
 	u8 Mem[SMS_STS_PRESENT_CURRENT_H-SMS_STS_PRESENT_POSITION_L+1];
 };

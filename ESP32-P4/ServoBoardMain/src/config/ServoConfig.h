@@ -10,12 +10,19 @@
 #include "DimensionsConfig.h"
 
 inline constexpr uint32_t SERVO_SYNC_READ_TIMEOUT_MS_DEFAULT = 3; ///< 同步读单批等待时限。
-inline constexpr uint16_t SERVO_TARGET_SPEED_DEFAULT = 3400; ///< 标定/直控/闭环的目标速度上限 steps/s。
-// 2026-11-20 用户要求"量程直接拉满"：1000 → 3400（协议上限，= 3400 counts/s ≈ 299°/s ≈ 缆速 28.7 mm/s）。
-// 注意：这只是**天花板**。闭环实际速度由"命令领先量 × 伺服内环"决定（领先 20c 时只有 ~267 c/s），
-// 所以拉满**不会**让闭环自己变快；它主要让直控点动/斜坡/一键紧绳/松绳能跑更快。
-// 拉满带来的风险：直控和松绳的冲击速度是原来的 3.4 倍，首次使用请从小步长（100~250c）开始试。
-inline constexpr uint8_t SERVO_TARGET_ACC_DEFAULT = 254; ///< 标定/直控默认加速度。
+inline constexpr uint16_t SERVO_TARGET_SPEED_DEFAULT = 3400; ///< 直控/标定/HOLD 的目标速度上限 counts/s。
+// 2026-12-10 曾试过 5000，现已回到 3400。单位按 0.0879°/count、相位 BIT2=1
+// 换算即 3400 counts/s ≈ 299°/s ≈ 0.83 圈/秒。
+// 该值只影响直控点动、斜坡、紧绳/松绳和 HOLD；关节闭环使用独立的
+// kFeedbackServoSpeed = 0（0 = 舵机固件最高速度），不受本常量影响。
+/**
+ * 标定/直控/闭环默认加速度。
+ *
+ * STS 表 41 号：0 = 最大加速度，254 = 最慢（单位 8.79°/s² 每档）。
+ * 2026-12-10 实测 85 加速度限制 = 254、86 加速度倍数 = 0，
+ * 即倍数条件已满足，41 写 0 就是舵机可达的最大加速度。
+ */
+inline constexpr uint8_t SERVO_TARGET_ACC_DEFAULT = 0;
 
 namespace mmhand::config::servo {
 
@@ -55,6 +62,11 @@ inline constexpr uint8_t kOnlineConfirmReads = 3;
 inline constexpr uint16_t kDiscoveryProbeTimeoutMs = 2; ///< 动态 BUS 探测单次最长阻塞时间。
 /** 单 BUS 控制容量只有一个事实来源，避免扫描策略与同步收发缓存的上限发生漂移。 */
 inline constexpr uint8_t kMaxControllableServosPerBus = MAX_SERVOS_PER_BUS;
+/**
+ * 舵机内存表"地址 + 长度"上限（不含）。
+ * STS 表最后一项是 86 号加速度倍数（FD 官方 STSXX 段），因此读到 87 为止。
+ */
+inline constexpr uint16_t kServoRegisterAddressLimit = 87;
 /** 离线 Mxx 的定向重扫间隔；包括曾经在线后掉线和首次全量扫描时缺失的舵机。 */
 inline constexpr uint32_t kOfflineRouteRescanIntervalMs = 500;
 /** 同一条 UART BUS 两次底层重启之间的最短间隔，避免反复抖动影响同 BUS 在线舵机。 */

@@ -11,7 +11,8 @@
  "dimensions": {
   "encoder_count": 21,
   "motor_count": 30,
-  "encoder_raw_modulo": 16384
+  "encoder_raw_modulo": 16384,
+  "servo_register_read_max_bytes": 8
  },
  "packets": [
   {
@@ -145,6 +146,12 @@
    "value": 25,
    "timestamp": true,
    "description": "控制跟踪舵机详情分片，携带起始通道和通道数"
+  },
+  {
+   "name": "PACKET_TYPE_SERVO_REGISTER",
+   "value": 26,
+   "timestamp": true,
+   "description": "舵机寄存器只读快照（电机号、起始地址、长度、字节）"
   }
  ],
  "commands": [
@@ -297,6 +304,12 @@
    "value": 240,
    "payload_bytes": 4,
    "description": "设置周期上行数据使能掩码，逐位开关非安全类遥测流，0xFFFFFFFF 恢复全部"
+  },
+  {
+   "name": "CMD_SERVO_REGISTER_READ",
+   "value": 241,
+   "payload_bytes": 3,
+   "description": "只读舵机内存表诊断：电机号、起始地址、长度、读回字节，用于参数基线"
   }
  ],
  "proto_ack_status": {

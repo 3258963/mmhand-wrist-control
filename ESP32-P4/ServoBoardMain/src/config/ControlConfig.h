@@ -26,13 +26,29 @@ inline constexpr uint32_t kPidDiagLogPeriodMs = 50;
 inline constexpr uint32_t kCanBusOfflineTimeoutMs = 1000;
 inline constexpr uint32_t kServoTelemetryTimeoutMs = 500;
 
+/**
+ * STS 舵机负载反馈是 10 bit 幅值（BIT10 为方向位），有效范围 0..1023。
+ * 任何超过 1023 的阈值都在物理上不可达，等于把保护关掉。
+ */
+inline constexpr int16_t kServoLoadMagnitudeMax = 1023;
+
 /** 直控与反馈模式的硬过载阈值；碰撞检测不使用该负载值。 */
 inline constexpr int16_t kDirectOverloadLoadThreshold = 1000;
 inline constexpr int16_t kWristDirectOverloadLoadThreshold = 1010; ///< M27..M29 舵机负载幅值。
 inline constexpr uint32_t kWristDirectOverloadHoldMs = 1000; ///< 腕部直控连续过载的反馈时间。
-inline constexpr int16_t kFeedbackOverloadLoadThreshold = 2000;
+inline constexpr int16_t kFeedbackOverloadLoadThreshold = 1000;
 inline constexpr uint8_t kDirectOverloadLatchCycles = 20;
 inline constexpr uint8_t kFeedbackOverloadLatchCycles = 20;
+
+static_assert(kDirectOverloadLoadThreshold > 0 &&
+                  kDirectOverloadLoadThreshold <= kServoLoadMagnitudeMax,
+              "direct overload threshold must be reachable by a 10-bit load");
+static_assert(kWristDirectOverloadLoadThreshold > 0 &&
+                  kWristDirectOverloadLoadThreshold <= kServoLoadMagnitudeMax,
+              "wrist direct overload threshold must be reachable by a 10-bit load");
+static_assert(kFeedbackOverloadLoadThreshold > 0 &&
+                  kFeedbackOverloadLoadThreshold <= kServoLoadMagnitudeMax,
+              "feedback overload threshold must be reachable by a 10-bit load");
 
 /** 速度 0 表示使用舵机固件默认速度，适合连续反馈控制。 */
 inline constexpr uint16_t kFeedbackServoSpeed = 0;

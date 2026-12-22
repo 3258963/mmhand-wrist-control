@@ -365,16 +365,26 @@ bool sendTaskRuntimePacket(const TaskRuntimeSnapshot& diag)
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
 
-// 上报舵机过载位图和每路锁存的触发 load。
+// 上报舵机过载位图和每路锁存的触发 load，并在尾部追加 65 号硬件状态。
+// 追加字段位于负载数组之后，旧上位机按长度校验只读前段，可直接兼容。
 bool sendFaultStatusPacket(SystemRuntimeContext* sharedData, uint32_t overloadFaultBitmap)
 {
-    uint8_t buffer[12 + SERVO_TOTAL_NUM * 2];
+    // 帧长 = 3 字节帧头 + 4 字节位图 + 30 路负载 + 30 路硬件状态 + 时间戳 + 尾字节。
+    uint8_t buffer[12 + SERVO_TOTAL_NUM * 2 + SERVO_TOTAL_NUM];
+    static_assert(12 + SERVO_TOTAL_NUM * 2 + SERVO_TOTAL_NUM <= 256,
+                  "fault status packet exceeds one-byte length field");
     int16_t faultLoads[SERVO_TOTAL_NUM] = {0};
+    uint8_t hardwareStatus[SERVO_TOTAL_NUM] = {0};
     if (sharedData) {
         SharedSafetyGuard guard;
         for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++) {
             faultLoads[ch] = sharedData->overload_fault_load[ch];
         }
+    }
+    ServoTelemetryData_t telemetry;
+    if (sharedData && sharedData->servoTelemetryQueue.peek(&telemetry)) {
+        memcpy(hardwareStatus, telemetry.hardwareStatus,
+               sizeof(hardwareStatus));
     }
     size_t idx = 0;
 
@@ -391,13 +401,42 @@ bool sendFaultStatusPacket(SystemRuntimeContext* sharedData, uint32_t overloadFa
         buffer[idx++] = (uint8_t)((encodedLoad >> 8) & 0xFF);
         buffer[idx++] = (uint8_t)(encodedLoad & 0xFF);
     }
+    for (uint8_t ch = 0; ch < SERVO_TOTAL_NUM; ch++) {
+        buffer[idx++] = hardwareStatus[ch];
+    }
     appendU32BigEndian(buffer, &idx, p4::platform::time::monotonicMillis());
     buffer[idx++] = PROTOCOL_TAIL;
     buffer[1] = (uint8_t)(idx - 2);
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
-/** 上报 30 路标定 ABS 范围及有效位；该范围仅用于诊断与快照恢复。 */
-bool sendMotorAbsLimitPacket(SystemRuntimeContext* sharedData)
+/**
+ * 编码一条只读寄存器诊断结果。
+ *
+ * 负载固定 4 + 8 字节：电机号、起始地址、长度、状态，随后是 8 字节原始数据
+ * （实际有效字节数由 len 决定，其余补 0）。固定长度使上位机不必依赖变长解析。
+ */
+bool sendServoRegisterPacket(uint8_t motor, uint8_t addr, uint8_t len,
+                             uint8_t status, const uint8_t* data)
+{
+    uint8_t buffer[3 + 4 + SERVO_REGISTER_READ_MAX_BYTES + kP4TimestampBytes + 1];
+    size_t idx = 0;
+    buffer[idx++] = PROTOCOL_HEADER;
+    buffer[idx++] = 0x00;
+    buffer[idx++] = PACKET_TYPE_SERVO_REGISTER;
+    buffer[idx++] = motor;
+    buffer[idx++] = addr;
+    buffer[idx++] = len;
+    buffer[idx++] = status;
+    for (uint8_t i = 0; i < SERVO_REGISTER_READ_MAX_BYTES; ++i) {
+        buffer[idx++] = (data && i < len) ? data[i] : 0;
+    }
+    appendU32BigEndian(buffer, &idx, p4::platform::time::monotonicMillis());
+    buffer[idx++] = PROTOCOL_TAIL;
+    buffer[1] = (uint8_t)(idx - 2);
+    return FW_SERIAL_WRITE(buffer, idx) == idx;
+}
+
+/** 上报 30 路标定 ABS 范围及有效位；该范围仅用于诊断与快照恢复。 */bool sendMotorAbsLimitPacket(SystemRuntimeContext* sharedData)
 {
     if (!sharedData) {
         return false;
@@ -744,7 +783,9 @@ bool sendServoRawPacket(const ServoAngleData_t& servoRaw)
     return FW_SERIAL_WRITE(buffer, idx) == idx;
 }
 
-/** 100 Hz 遥测不重复携带在线数组，在线状态统一来自 SYSTEM_STATUS。 */
+/** 100 Hz 遥测不重复携带在线数组，在线状态统一来自 SYSTEM_STATUS。
+ *  65 号硬件状态走 FAULT_STATUS，本包保持 8 字节/路以守住 255 字节帧长上限。
+ */
 bool sendServoTelemetryPacket(const ServoTelemetryData_t& telemetry)
 {
     static_assert(3 + SERVO_TOTAL_NUM * 8 + kP4TimestampBytes + 1 <= 256,

@@ -962,17 +962,45 @@ def parse_multiturn_restore_result_packet(payload: bytes) -> Optional[Tuple[int,
     return struct.unpack(">III", payload)
 
 
-def parse_fault_status_packet(payload: bytes) -> Optional[Tuple[int, List[Optional[int]]]]:
+def parse_servo_register_packet(
+    payload: bytes,
+) -> Optional[Tuple[int, int, int, int, bytes]]:
+    """解析只读寄存器诊断回执：电机号、起始地址、长度、状态、有效字节。
+
+    负载固定 4 + 8 字节；status 非 0 时 data 全部补 0，调用方不应使用。
+    """
+    expected = 4 + SERVO_REGISTER_READ_MAX_BYTES
+    if len(payload) != expected:
+        return None
+    motor, addr, length, status = payload[0], payload[1], payload[2], payload[3]
+    if length > SERVO_REGISTER_READ_MAX_BYTES:
+        return None
+    return motor, addr, length, status, bytes(payload[4:4 + length])
+
+
+def parse_fault_status_packet(
+    payload: bytes,
+) -> Optional[Tuple[int, List[Optional[int]], List[int]]]:
+    """解析过载位图、每路锁存触发负载，以及 65 号硬件状态位图。
+
+    尾部 30 字节硬件状态是 2026-12 追加字段；旧固件只发 4+60 字节时
+    返回全 0，调用方据此跳过硬件状态显示。
+    """
     if len(payload) < 4:
         return None
     fault_bitmap = struct.unpack(">I", payload[:4])[0]
     trigger_loads: List[Optional[int]] = [None] * MOTOR_COUNT
+    hardware_status: List[int] = [0] * MOTOR_COUNT
     if len(payload) >= 4 + MOTOR_COUNT * 2:
         offset = 4
         for i in range(MOTOR_COUNT):
             trigger_loads[i] = struct.unpack(">h", payload[offset:offset + 2])[0]
             offset += 2
-    return fault_bitmap, trigger_loads
+    if len(payload) >= 4 + MOTOR_COUNT * 3:
+        offset = 4 + MOTOR_COUNT * 2
+        for i in range(MOTOR_COUNT):
+            hardware_status[i] = payload[offset + i]
+    return fault_bitmap, trigger_loads, hardware_status
 
 
 def parse_tactile_packet(

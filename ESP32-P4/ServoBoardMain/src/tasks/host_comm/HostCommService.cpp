@@ -61,6 +61,7 @@ struct HostCommRuntimeContext {
     uint32_t lastSystemStatusSentMs;
     bool systemStatusSentInitialized;
     uint32_t lastServoRouteGenerationSent;
+    uint32_t lastServoRegisterResultTokenSent; ///< 已上报的只读寄存器诊断代际。
     uint32_t lastManualReferenceSequenceSent;
     uint32_t lastManualReferenceValidMaskSent;
     uint8_t lastManualReferenceCommittedSent;
@@ -199,6 +200,8 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
     auto& lastSystemStatusSentMs = runtime.lastSystemStatusSentMs;
     auto& systemStatusSentInitialized = runtime.systemStatusSentInitialized;
     auto& lastServoRouteGenerationSent = runtime.lastServoRouteGenerationSent;
+    auto& lastServoRegisterResultTokenSent =
+        runtime.lastServoRegisterResultTokenSent;
     auto& lastManualReferenceSequenceSent = runtime.lastManualReferenceSequenceSent;
     auto& lastManualReferenceValidMaskSent = runtime.lastManualReferenceValidMaskSent;
     auto& lastManualReferenceCommittedSent = runtime.lastManualReferenceCommittedSent;
@@ -599,6 +602,29 @@ bool stepHostCommService(SystemRuntimeContext* sharedData,
         if ((pendingStateSyncMask & STATE_SYNC_PRODUCT_FINGERPRINT) != 0) {
             if (sendProductFingerprintPacket()) {
                 pendingStateSyncMask &= ~((uint32_t)STATE_SYNC_PRODUCT_FINGERPRINT);
+            }
+        }
+
+        // 只读寄存器诊断：ServoBusTask 执行完把 result token 追平 request，
+        // 这里据此发布一次固定长度的回执，不占用周期遥测带宽。
+        const uint32_t registerResultToken =
+            sharedAtomicLoad(&sharedData->servo_reg_read_result_token);
+        if (registerResultToken != 0 &&
+            registerResultToken != lastServoRegisterResultTokenSent) {
+            uint8_t data[SERVO_REGISTER_READ_MAX_BYTES] = {0};
+            uint8_t status = 1;
+            {
+                SharedSafetyGuard guard;
+                memcpy(data, sharedData->servo_reg_read_data, sizeof(data));
+                status = sharedAtomicLoad(&sharedData->servo_reg_read_status);
+            }
+            if (sendServoRegisterPacket(
+                    sharedAtomicLoad(&sharedData->servo_reg_read_motor),
+                    sharedAtomicLoad(&sharedData->servo_reg_read_addr),
+                    sharedAtomicLoad(&sharedData->servo_reg_read_len),
+                    status,
+                    data)) {
+                lastServoRegisterResultTokenSent = registerResultToken;
             }
         }
 

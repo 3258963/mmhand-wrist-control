@@ -42,6 +42,14 @@ struct ServoRuntimeState {
     volatile uint32_t servo_reset_zero_failed_mask; ///< Reset Zero 失败 Mxx。
     volatile uint32_t servo_reset_zero_invalidated_joint_mask; ///< 必须重标 Jxx。
     volatile uint8_t servo_reset_zero_status; ///< RESET_ZERO_STATUS_*。
+    // 只读寄存器诊断：上位机请求由 HostCommTask 写，ServoBusTask 独占执行后回填结果。
+    volatile uint32_t servo_reg_read_request_token; ///< 请求代际；0 表示从未请求。
+    volatile uint8_t servo_reg_read_motor; ///< 请求的电机号 Mxx。
+    volatile uint8_t servo_reg_read_addr; ///< 请求的起始内存表地址。
+    volatile uint8_t servo_reg_read_len; ///< 请求字节数，上限 SERVO_REGISTER_READ_MAX_BYTES。
+    volatile uint32_t servo_reg_read_result_token; ///< 已完成代际，追上 request 后可发布。
+    volatile uint8_t servo_reg_read_status; ///< 0 成功、1 失败。
+    uint8_t servo_reg_read_data[SERVO_REGISTER_READ_MAX_BYTES]; ///< 读回字节。
 };
 
 #endif // P4_SYSTEM_CONTEXT_SERVO_RUNTIME_STATE_H
