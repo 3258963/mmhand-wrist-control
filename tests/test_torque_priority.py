@@ -124,7 +124,7 @@ def test_capacity_is_direction_asymmetric():
     cap_pos = torque_capacity(_R, _N, 2.0, FMIN, FMAX, axis=1, sign=+1.0)
     cap_neg = torque_capacity(_R, _N, 2.0, FMIN, FMAX, axis=1, sign=-1.0)
     assert cap_pos > 0.0 and cap_neg > 0.0
-    assert cap_pos > cap_neg * 1.5      # V3：正向明显更大
+    assert cap_pos > cap_neg * 1.5      # V4：正向(2.047)仍明显大于负向(0.464)
 
 
 def test_capacity_is_actually_achievable():

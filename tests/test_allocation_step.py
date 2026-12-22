@@ -80,8 +80,8 @@ def test_full_torque_when_within_capacity():
     2026-12-08：V3 的负 pitch 能力只有 ≈0.46 N·m，(0,−0.5) 已经**超能力**
     （α=0.914），所以改用 V3 下确实在能力内的 (0.2,−0.6)（α=1）。
     """
-    f_new, _fl, a, _info = allocation_step(_R, _N, 0.2, -0.6, 1.0, FMIN, FMAX)
-    f_old, _fl2, a_old = allocate_torque_priority(_R, _N, 0.2, -0.6, 1.0, FMIN, FMAX)
+    f_new, _fl, a, _info = allocation_step(_R, _N, 0.0, -0.2, 1.0, FMIN, FMAX)
+    f_old, _fl2, a_old = allocate_torque_priority(_R, _N, 0.0, -0.2, 1.0, FMIN, FMAX)
     assert a == 1.0 and a_old == 1.0
     assert f_new == pytest.approx(f_old, abs=1e-12)
 
@@ -89,9 +89,9 @@ def test_full_torque_when_within_capacity():
 def test_alpha_scaling_single_axis():
     """超能力时沿方向缩 α（V3 数值）。"""
     f, fl, a, info = allocation_step(_R, _N, 0.0, -1.5, 1.0, FMIN, FMAX)
-    assert a == pytest.approx(0.3047, abs=1e-4)
+    assert a == pytest.approx(0.3090, abs=1e-4)
     assert all(FMIN - 1e-9 <= v <= FMAX + 1e-9 for v in f), f
-    assert info["m_max"] == pytest.approx(0.4570, abs=1e-4)
+    assert info["m_max"] == pytest.approx(0.4635, abs=1e-4)
     assert fl & TDA_PRELOAD_RAISED
 
 
@@ -99,7 +99,7 @@ def test_dual_axis_does_not_stop():
     """旧实现会在这里停环；新实现给出 α<1 的可行解（V3 数值）。"""
     f, _fl, a, info = allocation_step(_R, _N, 0.2, -2.0, 1.0, FMIN, FMAX)
     assert f is not None
-    assert a == pytest.approx(0.2686, abs=1e-4)
+    assert a == pytest.approx(0.2075, abs=1e-4)
     assert all(FMIN - 1e-9 <= v <= FMAX + 1e-9 for v in f), f
     # 旧接口在同样工况下应该是 None（对照，证明差别真实存在）
     f_old, _fl2, _a2 = allocate_torque_priority(_R, _N, 0.2, -2.0, 1.0, FMIN, FMAX)
@@ -137,8 +137,8 @@ def test_big_floor_reduces_capacity():
     """
     _f, _fl, _a, i_low = allocation_step(_R, _N, 0.0, 1.0, 1.0, FMIN, FMAX)
     _f2, _fl2, _a2, i_hi = allocation_step(_R, _N, 0.0, 1.0, 20.0, FMIN, FMAX)
-    assert i_low["m_max"] == pytest.approx(2.0407, abs=1e-3)
-    assert i_hi["m_max"] == pytest.approx(1.8528, abs=1e-3)
+    assert i_low["m_max"] == pytest.approx(2.0469, abs=1e-3)
+    assert i_hi["m_max"] == pytest.approx(1.8523, abs=1e-3)
     assert i_hi["m_max"] < i_low["m_max"]
 
 
@@ -177,7 +177,7 @@ def test_alpha_cap_not_binding_when_worse():
     """能力远小于请求时，αcap 不起作用（真实 α 更小）。"""
     _f, _fl, a, _info = allocation_step(_R, _N, 0.0, -10.0, 1.0, FMIN, FMAX,
                                         alpha_cap=0.9)
-    assert a == pytest.approx(0.0457, abs=1e-3)
+    assert a == pytest.approx(0.0463, abs=1e-3)
     assert a < 0.9
 
 
@@ -204,7 +204,7 @@ def test_capacity_direction_dependent():
         c, s = math.cos(math.radians(th)), math.sin(math.radians(th))
         caps.append(capacity_closed_form(_R, _N, c, s, 1.0, FMIN, FMAX))
     assert max(caps) / min(caps) > 2.5
-    assert caps[3] == pytest.approx(0.4570, abs=1e-4)   # 270° = 纯 −pitch
+    assert caps[3] == pytest.approx(0.4635, abs=1e-4)   # 270° = 纯 −pitch
 
 
 def test_capacity_never_exceeds_bounds():

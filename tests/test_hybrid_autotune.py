@@ -261,6 +261,10 @@ class _StubWin:
 
     # 复刻真实方法
     _c1_fval = scope.ScopeWindow._c1_fval
+    _cl_flag = scope.ScopeWindow._cl_flag
+
+    def _in_gui_thread(self):
+        return True
     _c1_test_override = scope.ScopeWindow._c1_test_override
 
     def _cl_fval(self, key, default, lo, hi):

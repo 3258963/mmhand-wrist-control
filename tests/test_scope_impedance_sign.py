@@ -1,10 +1,4 @@
-"""阻抗外环 roll 输出取反（2026-11-23 台架方向修正）的接线测试。
-
-只验证一件事：`_cl_tick_impedance` 把 `wrist_impedance_torque` 返回的 roll
-乘 `IMPEDANCE_ROLL_SIGN`（=−1）后再交给力矩链；pitch 原样。
-
-不建 Qt 窗口：用 `ScopeWindow.__new__` 之外的纯 stub 调未绑定方法。
-"""
+"""阻抗、手动力矩和估计值共用一次坐标变换。"""
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -34,6 +28,9 @@ class _Stub:
     """只提供 `_cl_tick_impedance` 用到的成员，不碰 Qt。"""
 
     def __init__(self):
+        self._tick = SimpleNamespace(feedback=SimpleNamespace(now=1., encoder=((1.0, 0, 0), (1.0, 0, 0))))
+        self._axis_deg = scope.ScopeWindow._axis_deg
+        self._torque_axes = lambda: (True, True)
         self._imp_tau = None
         self._imp_flags = None
         self._imp_ff = None
@@ -56,17 +53,18 @@ class _Stub:
         self.force_calls.append((roll, pitch))
 
 
-def test_impedance_roll_output_is_negated(monkeypatch):
+def test_impedance_roll_preserves_ui_sign(monkeypatch):
     monkeypatch.setattr(scope, "wrist_impedance_torque",
                         lambda *a, **k: (0.10, 0.20, scope.IMP_OK))
     d = _Stub()
     scope.ScopeWindow._cl_tick_impedance(d, 1.0, -2.0)
-    assert d._imp_tau == (-0.10, 0.20), d._imp_tau
+    assert d._imp_tau == (0.10, 0.20)
+    assert scope.ui_to_model_torque(*d._imp_tau) == (-0.10, 0.20)
     assert d.force_calls == [(1.0, -2.0)]
 
 
 def test_impedance_roll_sign_constant():
-    assert scope.IMPEDANCE_ROLL_SIGN == -1.0
+    assert scope.model_to_ui_torque(-0.10, 0.20) == (0.10, 0.20)
 
 
 def test_impedance_no_target_still_stops(monkeypatch):

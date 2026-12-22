@@ -35,7 +35,7 @@ def check(name: str, ok: bool, detail: str = "") -> None:
 def arm_scene() -> None:
     win.connected = True
     win.armed = True
-    win._tension_last = (time.monotonic(), [2.0, 2.0, 2.0])
+    win._tension_last = (time.perf_counter(), [2.0, 2.0, 2.0])
     win._enc_filt_raw[16] = 0
     win._enc_filt_raw[17] = 0
     win.angle_baseline[16] = 0.0

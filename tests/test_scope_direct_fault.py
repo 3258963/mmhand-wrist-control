@@ -57,10 +57,14 @@ def test_repeated_2000_accumulates_and_obeys_ramp(win, jog_first):
     press(jog_first)
     win._on_ramp_tick()
     press(not jog_first)
-    assert win._ramp_state[27]["target"] == 4100
+    # 2026-12-09：M27 的 DIRECT_SIGN 改为 −1（用户要求按 + 变收绳），
+    # 累积方向随之反号。用 direct_delta 推期望值，避免再写死符号。
+    assert win._ramp_state[27]["target"] == 100 + 2 * scope.direct_delta(27, 2000)
     for _ in range(79):
         win._on_ramp_tick()
-    for pos in range(150, 4101, 50):
+    final = 100 + 2 * scope.direct_delta(27, 2000)
+    step = 50 if final > 100 else -50
+    for pos in range(100 + step, final + step, step):
         targets = [0] * 27 + [pos, 200, 300]
         assert win.rx_thread.tx_queue.get_nowait() == scope.build_motor_pos_abs_cmd(targets)
     assert win.rx_thread.tx_queue.empty()
@@ -98,7 +102,7 @@ def test_latched_overload_disarms_and_cancels_motion(win, fault_first):
 
 def test_normal_direct_done_allows_next_jog_but_fault_state_cannot_arm(win):
     win.armed = False
-    win._admit_sent_at = time.monotonic() - 0.2
+    win._admit_sent_at = time.perf_counter() - 0.2
     win._prior_applied_generation = 81
     for body in (status(0), status(1, pending=81, applied=81), status(1, reject=1)):
         win.rx_thread._dispatch(scope.PACKET_TYPE_SYSTEM_STATUS, body)

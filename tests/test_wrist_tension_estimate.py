@@ -17,8 +17,9 @@ def test_static_reflects_layout_change_and_uses_input_torque():
     end = wrist_eval(0.0, math.radians(5.0))
     base = static_c23_tensions(start.r_m, 5.0, (0.0, 0.0))
     at_end = static_c23_tensions(end.r_m, 5.0, (0.0, 0.0))
-    assert base == pytest.approx((11.24857641, 14.35212898))
-    assert tuple(b - a for a, b in zip(base, at_end)) == pytest.approx((0.89904805, 1.14113290))
+    # 2026-12-09：V4 几何重算（原 11.25/14.35 是 1.0 的 n̂）。
+    assert base == pytest.approx((1.07009104, 1.18804498))
+    assert tuple(b - a for a, b in zip(base, at_end)) == pytest.approx((0.00636948, 0.00973122))
 
     expected = (5.0, 12.0, 15.0)
     required = tuple(sum(r * f for r, f in zip(row, expected)) for row in end.r_m)
@@ -41,14 +42,14 @@ def test_observation_tab_compares_only_confirmed_sensors_and_exports(monkeypatch
     window.wrist_calib = WristCalib([-120_000.0] * 3, [0.0, 0.0])
     window._tension_sensor = object()
     window._tension_ch_map = [1, 2, 3]
-    window.t0 = time.monotonic() - 1.0
+    window.t0 = time.perf_counter() - 1.0
     window.angle_baseline[16] = 0.0
     window.angle_baseline[17] = 0.0
     model = wrist_eval(0.0, 0.0)
     monkeypatch.setattr(window, "_r_at_current", lambda: (0.0, 0.0, model, 0.0, 0.0))
 
     def feed(m28, m29, f2, f3):
-        now = time.monotonic()
+        now = time.perf_counter()
         window._tension_last = (now, [5.0, f2, f3])
         for key, value in (("enc_raw_16", 0), ("enc_raw_17", 0),
                            ("m28_abs", m28), ("m29_abs", m29)):
@@ -66,19 +67,19 @@ def test_observation_tab_compares_only_confirmed_sensors_and_exports(monkeypatch
         panel.k_edits[0].setText("5")
         panel._capture_reference()
         assert panel.live_cells[0][0].text() == "—"
-        assert panel.live_cells[0][2].text() == "11.249"
+        assert panel.live_cells[0][2].text() == "1.070"
         assert panel.live_cells[1][2].text() == "—"
         panel._sensor_checks[0].setChecked(True)
         feed(1120, 2000, 16.0, 14.2)
         panel.refresh(window._r_at_current())
-        assert panel.live_cells[0][2].text() == "16.249"
-        assert panel.live_cells[0][3].text() == "0.249"
+        assert panel.live_cells[0][2].text() == "6.070"
+        assert panel.live_cells[0][3].text() == "-9.930"
         panel._capture_point()
-        assert "0.249 N" in panel.summary.text()
+        assert "9.930 N" in panel.summary.text()
         panel._export()
         with next(tmp_path.glob("wrist_tension_compare_*.csv")).open(encoding="utf-8-sig") as file:
             row = next(csv.DictReader(file))
-        assert float(row["c2_elastic_err_n"]) == pytest.approx(0.24858)
+        assert float(row["c2_elastic_err_n"]) == pytest.approx(-9.92991)
         assert float(row["c2_baseline_counts"]) == pytest.approx(1000)
         assert math.isnan(float(row["c3_meas_n"]))
         assert math.isnan(float(row["c3_static_err_n"]))

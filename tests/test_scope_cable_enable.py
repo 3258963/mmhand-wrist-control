@@ -41,7 +41,7 @@ class _FakeSerial:
         return None
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def win():
     # 布局加载读用户真实存档：测试必须以空档启动，保证勾选态确定。
     real_load = scope.load_layout_json
@@ -70,6 +70,8 @@ def _arm_env(w):
     _set_online(w, (27, 28, 29))
     w.route_info["scan_state"] = 0
     w.last_servo_abs_all = [100] * 30
+    for m in scope.SERVO_TARGETS:
+        w.channels[f"m{m}_abs"].buf.append(0, 100)
     w.status_info["multiturn_unknown"] = 0
     w.status_info["state"] = 1
     w.estop_latched = False
@@ -164,9 +166,10 @@ def test_manual_target_accumulates_from_last_target(win):
     win.targets = {27: 1000, 28: 1000, 29: 1000}
     win.target_edits[27].setText("2000")
     win._send_manual_target(27, win.target_edits[27])
-    assert win.targets[27] == 3000, win.targets
+    # 2026-12-09：M27 的 DIRECT_SIGN 改为 −1（按 + 变收绳），位移方向随之反号。
+    assert win.targets[27] == 1000 + scope.direct_delta(27, 2000), win.targets
     win._send_manual_target(27, win.target_edits[27])
-    assert win.targets[27] == 5000, win.targets
+    assert win.targets[27] == 1000 + 2 * scope.direct_delta(27, 2000), win.targets
     win.armed = False
 
 
@@ -189,8 +192,9 @@ def test_direct_within_step_twice_is_batch(win):
 def test_goto_zero_skips_unchecked(win):
     _arm_env(win)
     win.ramp_check.setChecked(False)
-    win.armed = True
+    # 先选活动域再模拟使能成功。使能后改勾选会触发 STOP，禁止继续回零。
     win.cable_enable_checks[29].setChecked(False)
+    win.armed = True
     win._do_goto_zero({"motors": {"27": 1000, "28": 2000, "29": 3000}})
     frames = win.rx_thread.frames
     # 回零已改成**一帧 0xD3 批量**（逐帧 0xDE 会被固件按代际合并，只执行最后一台）
@@ -210,7 +214,9 @@ def test_force_step_skips_unchecked(win):
     win._motor_origin = {27: 0, 28: 0, 29: 0}
     win._force_base = [0, 0, 0]
     win._force_trim = [0.0, 0.0, 0.0]
-    win.targets = {m: None for m in (27, 28, 29)}   # 实测位置回退起点=0（免顺序污染）
+    win.targets = dict.fromkeys(scope.SERVO_TARGETS)
+    for m in scope.SERVO_TARGETS:
+        win.channels[f"m{m}_abs"].buf.append(0, 0)
     win._cl_motor_on = frozenset({27, 28})
     win._apply_force_step([500, 600, 700], 3000)
     frames = win.rx_thread.frames
@@ -246,3 +252,11 @@ def test_layout_roundtrip(win, monkeypatch):
     assert win._enabled_motor_mask() == (1 << 27) | (1 << 29)
     win.cable_enable_checks[28].setChecked(True)
     assert win._enabled_motor_mask() == ALL_MASK
+
+def test_scope_change_while_armed_preempts_goto_zero(win):
+    _arm_env(win)
+    win.armed = True
+    win.cable_enable_checks[29].setChecked(False)
+    assert not win.armed and win.estop_latched and win._lease_blocked
+    win._do_goto_zero({"motors": {"27": 1000, "28": 2000, "29": 3000}})
+    assert win.rx_thread.frames == [scope.build_stop_cmd()]

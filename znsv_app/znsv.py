@@ -127,6 +127,7 @@ class ZnsvTransmitter:
         self.info = None        # (temp_raw, address, baud_code, sample_rate)
         self.info_at = None
         self.sequence = 0
+        self._responses = collections.deque(maxlen=512)  # 最近有效的重量帧及其往返耗时
         self.timeouts = 0
         self.protocol_errors = 0
         self.last_write = None  # (label, 状态文本, 时间)
@@ -159,12 +160,8 @@ class ZnsvTransmitter:
             from serial import Serial
             self._factory = Serial
         self._port = self._factory(port=port, baudrate=baudrate, timeout=0, write_timeout=0.1)
-        try:
-            # 打开时先放掉方向线（继承上一次状态会把总线占住）
-            self._port.rts = False
-            self._port.dtr = False
-        except Exception:
-            pass
+        if not hasattr(self._port, 'release_lines'):  # D2XX 打开时已检查方向线
+            self._release_lines(self._port)
         # write_timeout 20 → 100 ms（2026-11-25）：电机一动，USB 调度延迟
         # 轻松超过 20 ms，写超时会抛 SerialTimeoutException —— 旧代码把它当
         # "串口异常" 直接退出轮询线程 → 张力永久断流 → 力控冻结（现场"卡死"）。
@@ -178,17 +175,41 @@ class ZnsvTransmitter:
         port = self._port
         return port is not None and port.is_open
 
+    @staticmethod
+    def _release_lines(port):
+        try:
+            if hasattr(port, 'release_lines'):
+                port.release_lines()
+            else:
+                port.rts = False
+                port.dtr = False
+        except Exception:
+            pass  # 设备已拔出也要继续关闭句柄
+
+    def link_stats(self):
+        """最近一秒已校验重量帧。往返包括主机等待、USB 和变送器处理时间。"""
+        port = self._port
+        cutoff = self._clock() - 1.0
+        packets = [(t, ms) for t, ms in tuple(self._responses) if t > cutoff]
+        rtt = sorted(ms for t, ms in packets)
+        gaps = [(b[0] - a[0]) * 1000 for a, b in zip(packets, packets[1:])]
+        latency = getattr(port, 'latency_ms', None)
+        return dict(tension_transport=('offline' if port is None else 'D2XX' if latency else 'VCP'),
+                    tension_latency_ms=latency,
+                    tension_fallback=getattr(port, 'fallback_reason', ''),
+                    tension_target_hz=round(1 / self.period, 2),
+                    tension_rx_hz=len(packets),
+                    tension_rtt_p95_ms=round(rtt[math.ceil(len(rtt) * .95) - 1], 2) if rtt else None,
+                    tension_gap_max_ms=round(max(gaps), 2) if gaps else None,
+                    tension_timeouts=self.timeouts, tension_errors=self.protocol_errors)
+
     def disconnect(self):
         port, self._port = self._port, None
         # 2026-11-25：关端口前把 RTS/DTR 拉低（释放 485 方向线）。
         # 现象：上位机断开后变送器"对所有程序都不回话"，要断电重启才恢复 ——
         # 典型的适配器方向线被 last-open 状态卡在"发送"，把整条总线占住。
         if port is not None:
-            try:
-                port.rts = False
-                port.dtr = False
-            except Exception:
-                pass
+            self._release_lines(port)
         self._clear()  # 新连接不能复用旧样本、零碎缓冲与写队列状态
         if port is not None:
             port.close()
@@ -261,7 +282,7 @@ class ZnsvTransmitter:
                 self._end()
                 return None
             frame, phase = bytes(self._buffer), self._phase
-            self._end()
+            now = self._end()
             try:
                 if phase[0] == 'weights':
                     raw = parse_weights(frame, self.address)
@@ -279,6 +300,7 @@ class ZnsvTransmitter:
                 if phase[0] == 'write':
                     self.last_write = (phase[2], f'失败：{exc}', now)
                 return None
+            self._responses.append((now, (now - self._tx_started) * 1000))
             self.raw, self.received_at, self.sequence = raw, now, self.sequence + 1
             self.error = ''
             return raw
@@ -318,3 +340,4 @@ class ZnsvTransmitter:
             self._next_info = min(self._next_info, now + 0.2)  # 写命令后尽快补读
         self._phase, self._deadline = None, None
         self._next_send_at = now + self._gap_s
+        return now

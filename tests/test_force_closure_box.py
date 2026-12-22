@@ -35,18 +35,30 @@ def test_four_corners_are_feasible():
             assert all(x > 0.0 for x in nd)
 
 
-def test_boundary_is_tight_just_outside_fails():
-    """边界外一点必须失败 —— 否则说明盒画大了（那才是危险方向）。"""
+def test_box_corners_are_feasible():
+    """盒子必须**落在**可行域内（越界钳制才不会把腕钳进死区）。
+
+    2026-12-09 V4 实测：整个工作域（roll ±25、pitch −25…+45）全有全正零空间，
+    盒子直接取工作域，四角必须可行。
+    """
     r_lo, r_hi = FORCE_CLOSURE_ROLL_DEG
     p_lo, p_hi = FORCE_CLOSURE_PITCH_DEG
+    for r in (r_lo, r_hi):
+        for p in (p_lo, p_hi):
+            assert _nd(r, p) is not None, f"盒角不可行: roll={r}, pitch={p}"
+
+
+def test_far_outside_fails():
+    """远超轴线包络的位姿必须无解 —— 证明盒没有画到物理不可能的区域。"""
+    # V4 实测确实无解的轴向点（注意可行域不是单调的：roll −120° 反而又有解，
+    # 所以只取扫描确认过的三个点，不要按"越远越必然无解"推）。
     outside = [
-        (r_lo - 5.0, 0.0),      # roll 更负
-        (r_hi + 5.0, 0.0),      # roll 更正
-        (0.0, p_hi + 5.0),      # pitch 更高
-        (0.0, p_lo - 5.0),      # pitch 更低
+        (-110.0, 0.0),      # roll 更负
+        (90.0, 0.0),        # roll 更正
+        (0.0, -50.0),       # pitch 更低
     ]
     for r, p in outside:
-        assert _nd(r, p) is None, f"边界外仍可行，盒画小了: roll={r}, pitch={p}"
+        assert _nd(r, p) is None, f"包络外仍可行，说明模型退化: roll={r}, pitch={p}"
 
 
 # ---------------- ② 钳制行为 ----------------
@@ -60,7 +72,8 @@ def test_inside_is_identity():
 
 
 @pytest.mark.parametrize("r_deg,p_deg", [
-    (-25.0, 0.0), (20.0, 0.0), (0.0, 44.0), (0.0, -30.0), (-25.0, 44.0),
+    # 2026-12-09：盒子已扩到整个工作域（±25 / −25…45），所以取盒外点
+    (30.0, 0.0), (-30.0, 0.0), (0.0, 50.0), (0.0, -30.0), (30.0, 50.0),
 ])
 def test_outside_is_clamped_and_feasible(r_deg, p_deg):
     r, p, clamped = clamp_force_closure(math.radians(r_deg), math.radians(p_deg))

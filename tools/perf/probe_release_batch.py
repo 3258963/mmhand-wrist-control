@@ -49,7 +49,7 @@ win.ramp_check.setChecked(False)
 win.last_servo_abs_all = [100] * 30
 win._motor_origin = {27: 0, 28: 0, 29: 0}
 win.targets = {27: 1000, 28: 2000, 29: 3000}
-win._tension_last = (time.monotonic(), [2.0, 2.0, 2.0])
+win._tension_last = (time.perf_counter(), [2.0, 2.0, 2.0])
 win._tension_guard_saved = {"f_min": "", "f_max": ""}
 win.cl_edits["f_min"].setText("0")
 win.cl_edits["fmax_f"].setText("30")

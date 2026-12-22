@@ -1,13 +1,4 @@
-"""积分累积上限（2026-11-20 用户定案）的行为测试。
-
-设计变更：
-  · **取消条件积分闸门** —— 积分允许一直累积（含输出饱和期），
-    不再用 `|raw| < max_step` 冻结（那个闸门会让"改 max_step"顺手改掉积分窗口）。
-  · **只保留一个可调上限** `i_term_lim`（counts），界面上可改：
-      - 贡献上限 = i_term_lim
-      - 状态上限 = i_term_lim / Ki（N·s），自动换算
-      - 填 0 = 关闭积分（纯 P）
-"""
+"""张力积分上限与方向相关的抗饱和。"""
 import pytest
 
 from wrist_force_law import (
@@ -19,7 +10,7 @@ from wrist_force_law import (
 )
 
 KP, KI, DT = 10.0, 20.0, 0.01
-MS = 340.0      # 界面当前值（大限幅，正好验证"限幅不再影响积分"）
+MS = 340.0
 
 
 def _run(e, lim, ticks=300, ms=MS, integ=0.0, resid=0.0):
@@ -30,16 +21,15 @@ def _run(e, lim, ticks=300, ms=MS, integ=0.0, resid=0.0):
 
 # ---------------- 基元行为 ----------------
 
-def test_accumulates_even_when_output_saturated():
-    """饱和（kp·e=500 ≫ max_step=20）时也必须累积 —— 旧实现在这里会是 0。"""
-    e = 50.0                       # kp·e = 500 ≫ max_step=20 → 输出饱和
-    integ, _resid, _step = _incr_step(e, 0.0, 0.0, KP, KI, DT, 20.0, 5.0)
-    # 一步就顶到状态上限（5/20 = 0.25 N·s），说明"累积"确实发生了
-    assert integ == pytest.approx(5.0 / KI)
-    assert integ > 0.0
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_saturation_only_allows_unwinding(sign):
+    integ, _, step = _incr_step(sign * 50, 0.0, 0.0, KP, KI, DT, 20.0, 5.0)
+    assert integ == 0 and step == sign * 20
+    integ, _, step = _incr_step(-sign, 0.0, 0.0, KP, KI, DT, 20.0, 5.0, ff_term=sign * 50)
+    assert integ == pytest.approx(-sign * DT) and step == sign * 20
 
 
-def test_cap_is_the_only_brake():
+def test_integral_cap_when_unsaturated():
     """不同上限 → 积分停在不同位置；且贡献不超过上限。"""
     for lim in (5.0, 20.0, 50.0):
         integ, _ = _run(5.0, lim)
@@ -54,13 +44,12 @@ def test_zero_cap_disables_integral():
     assert step == int(round(KP * 5.0))
 
 
-def test_decoupled_from_max_step():
-    """同一上限下，改 max_step 不改变积分结果（旧实现会变）。"""
+def test_step_limit_blocks_growth_at_and_above_saturation():
     results = []
     for ms in (20.0, 50.0, 340.0):
         integ, _ = _run(5.0, 5.0, ms=ms)
         results.append(round(KI * integ, 6))
-    assert len(set(results)) == 1
+    assert results == [0.0, 0.0, 5.0]
 
 
 def test_unwinds_after_error_reverses():
@@ -72,9 +61,7 @@ def test_unwinds_after_error_reverses():
     assert KI * integ == pytest.approx(-5.0)
 
 
-def test_gate_no_longer_depends_on_saturation():
-    """小误差、大限幅（旧实现会因 |raw|<max_step 而积分）与大误差行为一致：
-    两者都累积，只是上限不同。"""
+def test_unsaturated_integrates_both_small_and_large_errors():
     small, _r1, _s1 = _incr_step(0.1, 0.0, 0.0, KP, KI, DT, 340.0, 5.0)
     big, _r2, _s2 = _incr_step(5.0, 0.0, 0.0, KP, KI, DT, 340.0, 5.0)
     assert small == pytest.approx(0.1 * DT)

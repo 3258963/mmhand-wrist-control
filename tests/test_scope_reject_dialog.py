@@ -107,7 +107,7 @@ def _arm_env(w):
 
 
 def _fresh_tension(w, vals=(1.0, 1.0, 1.0)):
-    w._tension_last = (time.monotonic(), list(vals))
+    w._tension_last = (time.perf_counter(), list(vals))
 
 
 def _pose_env(w):
@@ -233,6 +233,8 @@ def test_start_cl_gate_branches(win):
     win._cl_mode = "tension"
     assert "无新鲜张力数据" in win._start_cl_gate_reason()
     _fresh_tension(win)
+    from conftest import fresh_wrist_feedback
+    fresh_wrist_feedback(win)
     assert win._start_cl_gate_reason() is None
     # 未勾任何绳
     for cb in win.cable_enable_checks.values():
@@ -290,9 +292,12 @@ def test_release_gate_branches(win):
     win._release_plan = {"items": []}
     assert "还在执行" in win._release_gate_reason()
     win._release_plan = None
-    win.cl_edits["trim_sign"].setText("1,1")
+    # 2026-12-09：方向来自标定 k（trim_sign 已由 k 推导）；k 含 0 ⇒ 无方向基准
+    from wrist_control_law import WristCalib
+    saved = win.wrist_calib
+    win.wrist_calib = WristCalib([0.0, -1e5, -1e5], [0.0, 0.0])
     assert "trim方向非法" in win._release_gate_reason()
-    win.cl_edits["trim_sign"].setText("1,1,1")
+    win.wrist_calib = saved
 
 
 def test_tighten_gate_branches(win):
@@ -380,6 +385,11 @@ def test_tighten_stop_dialog_recheck_ready(win):
     _arm_env(win)
     win.armed = True
     _pose_env(win)
+    from conftest import fresh_wrist_feedback
+    fresh_wrist_feedback(win)
+    win._cl_motor_on = frozenset(scope.SERVO_TARGETS)
+    win._lease_blocked = False
+    win._tension_last = None
     win.cl_enabled = True
     win._tighten_cl_active = True
     win._stop_closed_loop("力控：张力数据丢失")

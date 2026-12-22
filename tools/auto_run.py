@@ -109,7 +109,7 @@ def main(argv=None) -> int:
             win.tension_baud_combo.setCurrentText(str(args.tension_baud))
         win._toggle_tension_port()
         ok = _wait(app, lambda: win._tension_last is not None
-                   and (time.monotonic() - win._tension_last[0]) < 0.5,
+                   and (time.perf_counter() - win._tension_last[0]) < 0.5,
                    20.0, "张力数据")
         if not ok:
             try:
@@ -125,7 +125,7 @@ def main(argv=None) -> int:
 
         print("[3/6] 设模式/自动调参/轮数")
         win.cl_mode_combo.setCurrentIndex(1)          # 张力控制
-        win._on_cl_mode_changed()
+        win._on_cl_mode_changed(1)                    # 签名要求 index（2026-12 改）
         win.cl_auto_tune_check.setChecked(True)
         win.cl_edits["auto_rounds"].setText(str(max(1, min(6, args.rounds))))
         _pump(app, 0.4)

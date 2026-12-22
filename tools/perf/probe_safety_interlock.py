@@ -63,7 +63,7 @@ for m in M.SERVO_TARGETS:
 
 
 def fresh(vals=(2.0, 2.0, 2.0)) -> None:
-    win._tension_last = (time.monotonic(), list(vals))
+    win._tension_last = (time.perf_counter(), list(vals))
 
 
 print("=== 1. 直控不看张力：超限也照发 ===")

@@ -1,6 +1,6 @@
 {
   "port": "COM23",
-  "baud": "115200",
+  "baud": "600000",
   "address": 1,
   "hz": 20.0,
   "decimals": 0,

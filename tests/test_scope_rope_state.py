@@ -135,8 +135,19 @@ def win():
     app.processEvents()
 
 
+
+
+def _set_release_sign(w, signs):
+    """松绳方向来源 = 标定 k（2026-12-08 起 trim_sign 由 k 推导）。
+
+    signs=(+1,+1,+1) 表示 trim_sign 全 +1 ⇒ k 必须全负。
+    """
+    from wrist_control_law import WristCalib
+    w.wrist_calib = WristCalib([-1e5 * s for s in signs], [0.0, 0.0])
+
+
 def _fresh_tension(w, vals=(2.0, 2.0, 2.0)):
-    w._tension_last = (time.monotonic(), list(vals))
+    w._tension_last = (time.perf_counter(), list(vals))
 
 
 class TestButtonsGating:
@@ -169,9 +180,11 @@ class TestButtonsGating:
         win.last_servo_abs_all = [0] * 30
         win._motor_origin = {27: 0, 28: 0, 29: 0}
         win.targets = {27: 1000, 28: 1000, 29: 1000}
+        win.connected = True
         win._tension_last = None            # 完全没有张力数据
         win._tension_sensor = None
         win._release_plan = None
+        _set_release_sign(win, (+1, +1, +1))
         win._on_release_rope()
         assert win._release_plan is not None, win.ctrl_status.text()
         for _ in range(4):
@@ -180,12 +193,13 @@ class TestButtonsGating:
         win.ramp_check.setChecked(True)
 
     def test_release_bad_sign_rejected(self, win):
+        """标定 k 不可用（含 0）⇒ 无方向基准，拒绝松绳。"""
         win.armed = True
         _fresh_tension(win)
-        win.cl_edits["trim_sign"].setText("0,1,1")
+        from wrist_control_law import WristCalib
+        win.wrist_calib = WristCalib([0.0, -1e5, -1e5], [0.0, 0.0])
         win._on_release_rope()
         assert "trim方向非法" in win.ctrl_status.text()
-        win.cl_edits["trim_sign"].setText("1,1,1")
 
     def test_release_sends_correct_deltas(self, win):
         # 松绳走 0xD3 批量帧（一步一帧）：逐帧 0xDE 会被固件按代际合并，
@@ -197,7 +211,7 @@ class TestButtonsGating:
         win._motor_origin = {27: 0, 28: 0, 29: 0}
         win.targets = {27: 1000, 28: 2000, 29: 3000}
         _fresh_tension(win)
-        win.cl_edits["trim_sign"].setText("1,1,1")
+        _set_release_sign(win, (+1, +1, +1))
         from desktop.core.protocol import CMD_MOTOR_POS_ABS
         win._on_release_rope()
         # 分步（5 步 × 500c）：第一步同步发出
@@ -221,6 +235,7 @@ class TestButtonsGating:
         win._motor_origin = {27: 0, 28: 0, 29: 0}
         win.targets = {27: 0, 28: 0, 29: 0}
         _fresh_tension(win)
+        _set_release_sign(win, (+1, +1, +1))
         win._on_release_rope()
         for _ in range(4):
             win._release_step()
@@ -239,8 +254,9 @@ class TestButtonsGating:
         win._motor_origin = {27: 0, 28: 0, 29: 0}
         win.targets = {27: 1000, 28: 1000, 29: 1000}
         _fresh_tension(win)                                       # 3 缆 2N
+        _set_release_sign(win, (+1, +1, +1))
         win._on_release_rope()                                    # 第一步：各 -500
-        win._tension_last = (time.monotonic(), [2.0, 9.0, 2.0])   # C2 涨到 9N 也不管
+        win._tension_last = (time.perf_counter(), [2.0, 9.0, 2.0])   # C2 涨到 9N 也不管
         for _ in range(4):
             win._release_step()
         assert win._release_plan is None
@@ -304,6 +320,8 @@ class TestButtonsGating:
         # 使 _start_closed_loop 成功：armed+磁编+起点齐全
         win._motor_origin = {27: 1000, 28: 2000, 29: 3000}
         win.status_info["control_mode"] = 1
+        from conftest import fresh_wrist_feedback
+        fresh_wrist_feedback(win)
         win._on_tighten_rope()
         assert win.cl_enabled, win.ctrl_status.text()
         assert win._force_recovery is True
@@ -373,11 +391,13 @@ class TestRampMutex:
             16: scope.ScopeWindow._axis_deg(16, 8000.0),
             17: scope.ScopeWindow._axis_deg(17, 9000.0)}
         win._motor_origin = {27: 1000, 28: 2000, 29: 3000}
-        win._tension_last = (time.monotonic(), [2, 2, 2])
+        win._tension_last = (time.perf_counter(), [2, 2, 2])
         win._cl_mode = "position"
         # 2026-11-10：位置模式必须带模型前馈才能启动（门禁新增），这里补齐
         from wrist_control_law import WristCalib
         win.wrist_calib = WristCalib([-130380.0] * 3, [0.0, 0.0])
+        from conftest import fresh_wrist_feedback
+        fresh_wrist_feedback(win)
         win._start_closed_loop()
         assert not win._ramp_timer.isActive()
         assert 27 not in win._ramp_state

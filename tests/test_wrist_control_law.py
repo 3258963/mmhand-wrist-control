@@ -56,7 +56,7 @@ def test_golden_feedforward():
     out, flags = wrist_control_step_model(make_p(), CALIB, 0.0, 0.0, 1.0, 0.0)
     assert out is not None and flags == FLAG_OK
     d = [o - org for o, org in zip(out, (1000, 2000, 3000))]
-    assert d[0] == pytest.approx(-20, abs=1)
+    assert d[0] == pytest.approx(0, abs=1)
     assert d[1] == pytest.approx(-56, abs=1)
     assert d[2] == pytest.approx(50, abs=1)
 

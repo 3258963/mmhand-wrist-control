@@ -37,12 +37,14 @@ class TestTDA:
         assert abs(tau_r) < 1e-10 and abs(tau_p) < 1e-10
 
     def test_nonzero_torque(self):
-        f, fl, a = tda_solve(_R, _N, 0.05, -0.03, 5.0, 0.5, 30.0)
+        # 2026-12-09：V4 下 (0.05,−0.03)/t=5 会触发 α 打折（flags=8），
+        # 改用 V4 能力内的 (0.02,−0.01)，才满足"α=1 精确交付"的前提。
+        f, fl, a = tda_solve(_R, _N, 0.02, -0.01, 5.0, 0.5, 30.0)
         assert f is not None and fl == TDA_OK and a == 1.0
         tau_r = sum(_R[0][i] * f[i] for i in range(3))
         tau_p = sum(_R[1][i] * f[i] for i in range(3))
-        assert tau_r == pytest.approx(0.05, abs=1e-10)
-        assert tau_p == pytest.approx(-0.03, abs=1e-10)
+        assert tau_r == pytest.approx(0.02, abs=1e-10)
+        assert tau_p == pytest.approx(-0.01, abs=1e-10)
 
     def test_alpha_saturation(self):
         f, fl, a = tda_solve(_R, _N, 5.0, 5.0, 5.0, 0.5, 30.0)
@@ -54,10 +56,10 @@ class TestTDA:
         assert f is None and fl & TDA_INFEASIBLE
 
     def test_no_null_direction(self):
-        # 2026-12-08：V3 的可达域比 1.0 大，原用的 (0.3,−0.2) 在 V3 下**有**零空间。
-        # V3 下第一个无全正 n̂ 的位姿是 (−3°, +45°)（pitch 顶到 45° 上限）。
-        out = wrist_eval(math.radians(-3.0), math.radians(45.0))
-        n = positive_null_direction(math.radians(-3.0), math.radians(45.0))
+        # 2026-12-09：V4 的零空间覆盖**整个工作域**（−25..25 / −25..45 全可行），
+        # 只能在域外取反例。(60°,60°) 在 V4 下确实无全正 n̂。
+        out = wrist_eval(math.radians(60.0), math.radians(60.0))
+        n = positive_null_direction(math.radians(60.0), math.radians(60.0))
         assert n is None
         f, fl, a = tda_solve(out.r_m if out.math_valid else _R, n,
                               0, 0, 5.0, 0.5, 30.0)
@@ -201,8 +203,13 @@ class TestForceV2:
         assert not (flags & FORCE_SENSOR_FAULT)
 
     def test_torque_tracking_convergence(self):
-        """给非零 τ_d，模拟一阶张力响应，验证 τ 误差收敛。"""
-        p = WristForceV2Params(**{**BASE, 'tau_d': (0.1, -0.05),
+        """给非零 τ_d，模拟一阶张力响应，验证 τ 误差收敛。
+
+        2026-12-09：V4 下 (0.1,−0.05) 超出该方向能力（α≈0.55 打折后到不了），
+        所以改成能力内的 (0.02,−0.01)。原值在 V3 下也是超能力的，只是当时
+        打折幅度小、误差仍下降了 27%（勉强过 50% 阈值）。
+        """
+        p = WristForceV2Params(**{**BASE, 'tau_d': (0.02, -0.01),
                                    'kp': 500.0, 'ki': 50.0})
         st = WristForceV2State()
         # 初始张力 = 零力矩 TDA 输出（τ≈0）
@@ -224,15 +231,18 @@ class TestForceV2:
                 f_cur[i] = max(0.0, f_cur[i])
             tau_r = sum(_R[0][j] * f_cur[j] for j in range(3))
             tau_p = sum(_R[1][j] * f_cur[j] for j in range(3))
-            tau_err_history.append(math.hypot(tau_r - 0.1, tau_p + 0.05))
+            tau_err_history.append(math.hypot(tau_r - 0.02, tau_p + 0.01))
         # 误差应明显减小（不必到零——纯 P+I 在一阶滞后下有残余）
         if tau_err_history:
             assert tau_err_history[-1] < tau_err_history[0] * 0.5, \
                 f"no convergence: first={tau_err_history[0]:.6f} last={tau_err_history[-1]:.6f}"
 
     def test_torque_tracking_with_sign(self):
-        """带 trim_sign 的闭环收敛：仿真植物按符号翻 trim 后再作用于张力。"""
-        p = WristForceV2Params(**{**BASE, 'tau_d': (0.1, -0.05),
+        """带 trim_sign 的闭环收敛：仿真植物按符号翻 trim 后再作用于张力。
+
+        2026-12-09：同 `test_torque_tracking_convergence`，τ_d 收到 V4 能力内。
+        """
+        p = WristForceV2Params(**{**BASE, 'tau_d': (0.02, -0.01),
                                    'trim_sign': (-1.0, 1.0, 1.0),
                                    'kp': 500.0, 'ki': 50.0})
         st = WristForceV2State()
@@ -248,7 +258,7 @@ class TestForceV2:
                 f_cur[i] = max(0.0, f_cur[i])
             tau_r = sum(_R[0][j] * f_cur[j] for j in range(3))
             tau_p = sum(_R[1][j] * f_cur[j] for j in range(3))
-            hist.append(math.hypot(tau_r - 0.1, tau_p + 0.05))
+            hist.append(math.hypot(tau_r - 0.02, tau_p + 0.01))
         assert hist and hist[-1] < hist[0] * 0.5, \
             f"no convergence with sign: first={hist[0]:.6f} last={hist[-1]:.6f}"
 
@@ -342,7 +352,7 @@ class TestPreloadWindow:
         w1 = preload_window(_R, _N, 0.0, 1.0, 0.5, 25.0)
         assert w0 is not None and w1 is not None
         assert w1[0] > w0[0]                 # 下界升（2.829 → 8.877）
-        assert w1[0] == pytest.approx(8.877, abs=0.05)
+        assert w1[0] == pytest.approx(5.549, abs=0.05)
 
     def test_none_when_torque_unreachable(self):
         """力矩远超能力 → 区间为空 → None。

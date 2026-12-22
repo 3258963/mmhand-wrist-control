@@ -35,31 +35,30 @@ def test_zero_pose_matches_static_solve(r_zero):
     """
     s = solve(r_zero, 5.0, F_MIN, F_MAX)
     assert s is not None and s.feasible
-    assert s.f2_n == pytest.approx(1.0558, abs=1e-3)
-    assert s.f3_n == pytest.approx(3.0952, abs=1e-3)
+    assert s.f2_n == pytest.approx(1.0701, abs=1e-3)
+    assert s.f3_n == pytest.approx(1.188, abs=1e-3)
     assert (s.f2_n, s.f3_n) == pytest.approx(static_c23_tensions(r_zero, 5.0, (0.0, 0.0)))
 
 
 def test_zero_pose_interval(r_zero):
-    """零位可行区间（V3）≈ [0.947, 40.38] N。"""
+    """零位时上界由复位绳自身决定。"""
     s = solve(r_zero, 5.0, F_MIN, F_MAX)
-    assert s.f1_lo_n == pytest.approx(0.9471, abs=1e-3)
-    assert s.f1_hi_n == pytest.approx(40.3847, abs=1e-3)
+    assert s.f1_lo_n == pytest.approx(0.9345, abs=1e-3)
+    assert s.f1_hi_n == F_MAX
     # 区间内的目标不钳动
     assert not s.limited and s.f1_target_n == pytest.approx(5.0)
-    # 目标钳到上界后，C3 正好等于 f_max
-    assert solve(r_zero, s.f1_hi_n, F_MIN, F_MAX).f3_n == pytest.approx(F_MAX, rel=1e-9)
+    assert solve(r_zero, s.f1_hi_n, F_MIN, F_MAX).f3_n < F_MAX
 
 
 def test_clamps_target_outside_interval(r_zero):
-    """超出区间要钳；V3 的上界是 40.38，所以用 60 N 才越界（1.0 时 12 N 就超了）。"""
+    """复位绳必须同时满足自身上限和其余两绳的限制。"""
     hi = solve(r_zero, 5.0, F_MIN, F_MAX).f1_hi_n
     assert hi > 12.0          # 确认 V3 区间确实比 1.0 宽
     s = solve(r_zero, hi + 20.0, F_MIN, F_MAX)
     assert s.feasible and s.limited
     assert s.f1_target_n == pytest.approx(s.f1_hi_n)
     # f2/f3 仍按**请求的**值算 —— 它就是"不加限幅会发生什么"的证据
-    assert s.f3_n > F_MAX
+    assert s.f3_n == pytest.approx(static_c23_tensions(r_zero, hi + 20.0, (0.0, 0.0))[1])
     low = solve(r_zero, 0.0, F_MIN, F_MAX)
     assert low.f1_target_n == pytest.approx(low.f1_lo_n)
 
@@ -131,5 +130,5 @@ def test_rejects_bad_input(r_zero):
 def test_describe_smoke(r_zero):
     text = describe(solve(r_zero, 5.0, F_MIN, F_MAX))
     # V3 的可行上限是 40.38（1.0 是 8.71），描述里应出现这个数
-    assert "C2" in text and "C3" in text and "40.38" in text
+    assert "C2" in text and "C3" in text and "25.00" in text
     assert describe(None) == "解算 无解"

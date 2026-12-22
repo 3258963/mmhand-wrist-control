@@ -52,6 +52,10 @@ class _Stub:
     MIX_STAGE_MANUAL = -1
     MIX_STAGE_DONE = -2
     _c1_fval = scope.ScopeWindow._c1_fval
+    _cl_flag = scope.ScopeWindow._cl_flag
+
+    def _in_gui_thread(self):
+        return True
     _c1_test_override = scope.ScopeWindow._c1_test_override
 
     def __init__(self, auto=False, sine=True, **edits):
