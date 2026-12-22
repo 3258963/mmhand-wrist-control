@@ -40,7 +40,11 @@ TELEMETRY_PATH = (os.environ.get("MMHAND_TELEMETRY") or "").strip()
 # 与 session_log 的区别：session_log 只在正常退出时写文件，进程被杀/断电就丢，
 # 而事故复盘恰恰最需要最后几秒。MMHAND_SAFETY_LOG=0 可关闭。
 SAFETY_LOG_ON = os.environ.get("MMHAND_SAFETY_LOG", "1") != "0"
+# 旧 50 Hz 对照表仅供兼容旧分析脚本，显式开启也只在闭环运行期间写入。
+DIRECT_LOG_ON = os.environ.get("MMHAND_DIRECT_LOG", "0") == "1"
+EXPERIMENT_LOG_ON = os.environ.get("MMHAND_EXPERIMENT_LOG", "1") != "0"
 _safety_log_path_cache: Path | None = None
+_safety_file_lock = threading.Lock()
 
 
 def safety_log_path() -> Path:
@@ -58,7 +62,7 @@ def safety_log(action: str, **fields) -> None:
         return
     try:
         detail = " ".join(f"{k}={v}" for k, v in fields.items())
-        with open(safety_log_path(), "a", encoding="utf-8") as fh:
+        with _safety_file_lock, open(safety_log_path(), "a", encoding="utf-8") as fh:
             fh.write(f"{datetime.now():%Y-%m-%d %H:%M:%S.%f}"[:-3]
                      + f" [{action}] {detail}\n")
             fh.flush()
@@ -67,7 +71,7 @@ def safety_log(action: str, **fields) -> None:
 
 import numpy as np
 import serial
-from PySide6.QtCore import QEvent, QObject, QPointF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QSize, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon
 from PySide6.QtWidgets import QPlainTextEdit, QScrollArea
 from PySide6.QtWidgets import (
@@ -132,6 +136,8 @@ PLOT_INTERVAL_MS = max(1, int(round(1000.0 / PLOT_HZ)))
 
 # 全局主题（app_theme：夜间/白天/赛博朋克/自定义；工具栏可切，即时生效）
 import app_theme as AT
+from wrist_control_law import MODEL_AXIS_SIGN
+from wrist_limits import TensionLimits
 # antialias 默认 **关**：实测（4 条 100Hz 曲线，原生窗口）+5.4ms/帧
 # （paint 7.5→12.9ms），75FPS 预算下会掉帧。想要顺滑线条可勾工具栏
 # 「抗锯齿」，见 _set_plot_aa()（会按需重建曲线项）。
@@ -140,7 +146,7 @@ pg.setConfigOptions(background=AT.T("plot_bg"), foreground=AT.T("plot_fg"),
 
 from desktop.core.communication.frame_decoder import FrameDecoder
 from desktop.core.generated_upper_protocol import (
-    CMD_UPLINK_MASK,
+    CMD_UPLINK_MASK, CMD_STOP, PROTO_ACK_STATUS_QUEUED,
     PACKET_TYPE_ENCODER_RAW,
     PACKET_TYPE_FAULT_STATUS,
     PACKET_TYPE_PROTO_ACK,
@@ -199,46 +205,14 @@ SCOPE_UPLINK_MASK = (UPLINK_MASK_SERVO_ANGLE |
 # 逐绳使能开关（2026-11-02）后活动域不再是固定 M27-29 全集：使能时按勾选
 # 动态算掩码（ScopeWindow._enabled_motor_mask），故不再有模块级 MOTOR_SCOPE_MASK。
 MOTOR_SOFT_LIMIT = 2000000  # counts 输出上界（≈int32 安全域，等效解除 ±5000；仅防溢出）
-# 伺服可持续速度上限 [counts/s]：必须与固件 `SERVO_TARGET_SPEED_DEFAULT` 一致。
-# 固件已从 1000 拉满到 **3400**（ServoConfig.h，2026-11-20），这里原来还写 1000，
-# 导致「命令能力 vs 伺服能力」的告警按过时的数误判（2026-11-24 修正）。
-#
-# ⚠ 但这只是**天花板**，不是闭环能达到的速度。固件注释实测：
-#   「闭环实际速度由『命令领先量 × 伺服内环』决定（领先 20c 时只有 ~267 c/s）」。
-# 因为力控输出是增量式 `target = 实测 + 步长`，**实测每拍刷新**，所以舵机看到的
-# 位置误差恒等于 `步长`。`max_step_f` 在本架构里充当的是**位置领先量**，
-# 不是速度上限 —— 它决定"给舵机喂多大误差"，舵机按误差给速度：
-#     v ≈ 13.35 × 领先量 [c/s]        （实测标定：20c → 267 c/s）
-#   领先 10c  → ~133 c/s（≈6 N/s 张力斜率）→ 松绳起步会慢到像"推不动"
-#   领先 20c  → ~267 c/s（≈12 N/s）
-#   领先 30c  → ~400 c/s（≈18 N/s）
-#   领先 120c → ~1600 c/s（≈74 N/s）
-#   领先 255c → ~3400 c/s  ← **才真的打满固件天花板**（3400/13.35 ≈ 255）
-# ⟹ **想让它跑快，`max_step` 要给到"比较大的值"**；给 34 只有 454 c/s。
-# 代价是过冲 ≈ 张力斜率 × 延时(26 ms)，所以它是"快 ↔ 过冲"的单旋钮；
-# 压过冲要靠 Kp/延时/速度前馈，不是靠把 max_step 压小。
-# 详见 docs/每拍限幅_领先量与舵机速度_20261124.md。
+# 固件限速和主机外环周期。max_step 是位置领先量，速度估算见 _check_cmd_authority。
 SERVO_MAX_COUNTS_PER_S = 3400.0
-# 闭环控制周期 [s]。
-#
-# 2026-11-20 用户选定 **100 Hz**（10 ms）：控制节拍与 P4 内环、舵机总线同拍。
-# 力控输出是增量式的（`out = 实测 + 步长`），命令**不会**跑到实测前面。
-#
-# ⚠ 2026-11-24 更正：以前这里写着「乘法约束 max_step × 频率 ≤ 伺服 c/s」是**错的**，
-# 那是把"领先量"当成了"速度"。按那条规则算出的 34 counts/拍，舵机只会跑 454 c/s。
-# `max_step × 频率` 只是"若舵机能完全跟上"的假想速率，用来做**饱和提示**可以，
-# 但不能当 `max_step` 的上限。真实速度见上面 13.35 c/s per count 的标定。
 CL_LOOP_PERIOD_S = 0.010
 # 力矩模式 α 的告警阈值（**只告警，不停环**）。
 # 2026-11-23 用户定案：目标超能力时**始终给到可行最大**（α=m_max/k），不拒绝启动；
 # α 小于本值时每秒提示一次"你填了多少、实际只有多少"。
 # 安全由 `f > f_max` 过载停环负责。
 ALPHA_WARN = 0.5
-# 位姿超出力封闭域多少度就**停环**（2026-11-23）。
-# 背景：现场 roll 读数 16.85°（可行域上限 +10°）被静默钳到 10° 继续控，
-# 模型 R/n̂ 与真实几何不符 → 分配出的 f_d 错 → C3 被单独收到 30N+ 还在收。
-# 钳制 >3° 就说明已经不在"能算准"的区域内，必须停下让用户摆回去。
-POSE_CLAMP_STOP_DEG = 3.0
 # 零空间份额下限（2026-11-23）。`n̂_i` 是第 i 根缆在"预紧"里能分到的比例；
 # 靠近力封闭边界时某一根会趋近 0（实测 roll=−18.2° 时 n̂=[0.235,0.972,**0.002**]）。
 # 这时那根缆**几乎无法承载预紧**：
@@ -246,18 +220,14 @@ POSE_CLAMP_STOP_DEG = 3.0
 #   · 就算有解，它也会被"永远收不满"→ 现场表现为**一直收绳**
 # 所以在分配之前先判"病态"，直接停下并告诉用户把腕摆离边界。
 FORCE_NULL_MIN_SHARE = 0.05
-# 分配层给 f_max 留的余量（2026-11-23）。f_d 不再顶到 f_max 天花板：
-# 现场某边界位姿下，目标力矩把 C3 分到正好 25.00 N，内环一次正常超调
-# （实测 25.06~26.05）就触发"张力过载 ≥25N"停环，表现为"跑一会就自动停"。
-# 留 min(1 N, 10% f_max) 给超调，真正的过载仍由守卫按 f_max 判。
-FORCE_FMAX_HEADROOM_N = 1.0
 # 力矩修正（慢积分外环）的修正量上限 [N·m]（2026-11-24）。
-# 意义：`τ_cmd = τ* + trim`，`|trim| ≤ 本值`。取 0.3 大约是本机最强方向（1.44）的 21%、
-# 最弱方向（0.43）的 70% —— 足够补"内环到不了"的差距，又不会把目标推到能力之外。
+# 意义：`τ_cmd = τ* + trim`，`|trim| ≤ 本值`。它只需补"内环到不了 f_d"的那点稳态差，
+# 不是用来扩大能力范围的 —— 真正的能力上限由 TDA 的 α 决定，这里填大只会把目标
+# 推到更不可行（所以下方还有"α<1 时冻结积分"）。
+# 量级参考（V4 几何 θ=0、f∈[0.5,30]）：最强方向 pitch+ ≈ 2.45 N·m、
+# 最弱方向 roll− ≈ 0.36 N·m；0.3 分别是它们的 12% / 83%。
 TAU_TRIM_MAX = 0.3
-# 过载停环的去抖拍数（2026-11-23）：连续 N 拍超 f_max 才停。
-# 目标贴着 f_max 时单拍超调（25.06 N）不应停环；真过载会持续 >30 ms。
-OVERLOAD_STOP_TICKS = 3
+SERIAL_WRITE_TIMEOUT_S = 0.050  # 限制阻塞写；不代表硬件停机时间
 # ---------- 张力链（ZNSV6-F8-485 八通道称重变送器，驱动 znsv_app/znsv.py） ----------
 # 逻辑通道号(1..8) → C1/C2/C3。2026-10-28 用户实机确认：C1↔CH1、C2↔CH2、
 # C3↔CH3（原工程体检报告曾测得传感器落 CH1/5/7，以本次确认为准）。
@@ -316,10 +286,7 @@ TENSION_POLL_HZ = 200.0            # 缺省值（存档里没有时用它）
 TENSION_POLL_HZ_CHOICES = ("50", "100", "125", "150", "200", "250")
 # 超过这个值就提示"设备可能挂死"（实测 250Hz 在 1280Hz 采样下不稳定）
 TENSION_POLL_HZ_WARN = 220.0
-                            # 周期 5 ms，样本年龄 ≤5 ms（平均 2.5 ms）；控制环 100 Hz
-                            # 每拍必有新值。比 250 Hz 留 20% 余量（早先 250 Hz 下曾
-                            # 出现回复被下一轮冲掉而丢帧），又不牺牲内环带宽。
-                            # 一帧事务 0.75 ms @600000，带宽占用约 15%，余量充足。
+# 200 Hz 对应 5 ms 请求周期，实际收帧率仍取决于 USB、变送器和调度。
 # J16/J17 角度显示方向（-1 = 与磁编原始方向相反，按用户实测约定）。
 AXIS_SIGN = {16: 1.0, 17: -1.0}   # J16=ROLL / J17=PITCH 方向（2026-11-23 用户要求改回）
 # 界面 pitch ↔ 模型 pitch（+X 右手定则）的换算。
@@ -327,13 +294,16 @@ AXIS_SIGN = {16: 1.0, 17: -1.0}   # J16=ROLL / J17=PITCH 方向（2026-11-23 用
 # 界面角 = AXIS_SIGN[17]·raw，模型角 = 界面角（本常数 +1）。
 # 若以后要翻 pitch 正方向：**两个一起改**（AXIS_SIGN[17] 与 PITCH_MODEL_SIGN 同时取反），
 # 只改一个会让 R/l 与编码器错位、闭环变正反馈。
-PITCH_MODEL_SIGN = 1.0
-# 阻抗外环输出的 roll 符号（2026-11-23 台架：给正 roll 目标，腕往反方向走）。
-# 只作用于**阻抗外环的最终 τ_roll**（弹簧 K·e、阻尼 D·ė、前馈 τ_ff 一起翻），
-# 不影响位置环 / 张力 / 张紧 / 力矩四个模式。
-# 放在这里而不是 `wrist_impedance.py`：该模块保持"UI 角度口径的纯函数"，
-# 硬件方向约定统一由调用方（本文件）负责——与 MODEL_AXIS_SIGN 同款。
-IMPEDANCE_ROLL_SIGN = -1.0
+PITCH_MODEL_SIGN = MODEL_AXIS_SIGN[1]
+
+
+def ui_to_model_torque(roll, pitch):
+    return MODEL_AXIS_SIGN[0] * roll, MODEL_AXIS_SIGN[1] * pitch
+
+
+def model_to_ui_torque(roll, pitch):
+    # S 为对角正交矩阵，逆变换等于自身。
+    return ui_to_model_torque(roll, pitch)
 
 
 def pitch_model_deg(pitch_deg: float) -> float:
@@ -349,17 +319,15 @@ def pitch_ui_range() -> tuple:
 
 # J16/J17 滤波链：中值5(砍EMI尖刺) + EMA低通(压宽带噪声)——实现抽出为
 # wrist_filter.py（可移植模块），此处仅引用；设计依据见该模块 docstring。
-from wrist_filter import FILTER_ALPHA, FILTER_MEDIAN_N, WristAxisFilter, unwrap_counts
+from wrist_filter import FILTER_ALPHA, FILTER_MEDIAN_N, WristAxisFilter
 # 2026-12-02：腕部几何切换为 **2.0（2026-12-01 电机盒 CAD）**。
 # 做法是把 2.0 交接包里的 `wrist_model.py` 直接替换本目录同名文件，
 # 所以这里就是普通 import —— 不再需要运行期开关。
 # 旧几何备份在 `wrist_model_v1_backup.py`（想回退就覆盖回去）。
-from wrist_model import (FORCE_CLOSURE_ENVELOPE_PITCH_DEG,
-                         FORCE_CLOSURE_ENVELOPE_ROLL_DEG, PITCH, RANGE_DEG,
-                         ROLL, clamp_force_closure, positive_null_direction,
-                         wrist_eval)
+from wrist_model import PITCH, RANGE_DEG, ROLL, positive_null_direction, wrist_eval
 from znsv_app.widgets import Sparkline
 from znsv_app.znsv import ZnsvTransmitter
+from znsv_app.ftdi_port import open_tension_port
 
 # 一键松绳的每台放绳量（counts；方向由 trim_sign 决定，PLAN v8.2 D2）
 RELEASE_COUNTS = 2500
@@ -458,6 +426,13 @@ def tighten_t_use(t_tgt_raw, t_min_ui, t_max_ui, t_min_req, t_max_allow):
 def CHC(i: int) -> str:
     """C{i+1} 缆分类色（随主题）。"""
     return AT.T("channels")[i]
+from types import MappingProxyType
+from wrist_feedback import Feedback, GenerationGuard, POSE_MAX_S, P4_MAX_S
+from wrist_link import WristRxFeedback, filter_axis
+import wrist_control_trace as force_trace
+import wrist_experiment
+from wrist_feedforward import (LeadModel, LengthRate, coordinate_lead,
+                               tracking_errors, MAX_DT as FF_MAX_DT)
 from wrist_tension import (TENSION_OVERLOAD, TENSION_SLACK, TENSION_STALE,
                            TensionConfig, tension_evaluate)
 import wrist_autotune as wrist_autotune
@@ -487,12 +462,13 @@ DIRECT_REJECT_NAMES = {
     0: "无", 1: "状态不允许", 2: "硬件不可控", 3: "多圈未知",
     4: "事件队列满", 5: "命令过期", 6: "系统故障",
 }
-from mmhand_scope_export import (EXPORT_DIR, dump_csv, load_layout_json,
-                                 load_named_json, safe_export_path,
-                                 save_layout_json, save_named_json)
+from mmhand_scope_export import (EXPORT_DIR, dump_csv, dump_csv_merged,
+                                 load_layout_json, load_named_json,
+                                 safe_export_path, save_layout_json,
+                                 save_named_json)
 from wrist_control_law import (FLAG_FEEDBACK_CLAMPED, FLAG_GEOM_INVALID,
                                FLAG_I_CLAMPED, FLAG_LOW_PITCH, FLAG_NONFINITE,
-                               FLAG_TARGET_CLAMPED, K_NOMINAL_ABS, MODEL_AXIS_SIGN,
+                               FLAG_TARGET_CLAMPED, K_NOMINAL_ABS, SERVO_LEAD_GAIN_S,
                                SPOOL_RADIUS_M, WristCalib, WristControlParams,
                                WristPidState,
                                parse_wrist_calib,
@@ -527,21 +503,23 @@ PALETTE = [
 
 
 class RelativeTimeAxis(pg.AxisItem):
-    """X 轴：默认相对秒，可切换为绝对时间 HH:MM:SS。"""
+    """每个窗口有自己的会话零点，悬停和刻度共用同一时钟。"""
 
     absolute = False
+    origin = None
+
+    def format_time(self, seconds, *, millis=True):
+        if not self.absolute or self.origin is None:
+            return f"{seconds:.3f} s"
+        whole, ms = divmod(round((self.origin + seconds) * 1000), 1000)
+        stamp = time.strftime("%H:%M:%S", time.localtime(whole))
+        return f"{stamp}.{ms:03d}" if millis else stamp
 
     def tickStrings(self, values, scale, spacing):
-        if not self.absolute:
-            return [f"{v:.1f}" for v in values]
-        out = []
-        for v in values:
-            stamp = time.strftime("%H:%M:%S", time.localtime((SCOPE_WINDOW_T0 or time.time()) + v))
-            out.append(stamp)
-        return out
-
-
-SCOPE_WINDOW_T0 = None
+        if not self.absolute or self.origin is None:
+            digits = 3 if spacing < .01 else 2
+            return [f"{v:.{digits}f}s" for v in values]
+        return [self.format_time(v, millis=spacing < 1.) for v in values]
 
 
 class RingBuffer:
@@ -551,60 +529,67 @@ class RingBuffer:
         self.capacity = capacity
         self.t = np.full(capacity, np.nan)
         self.v = np.full(capacity, np.nan)
-        self.head = 0  # 下一个写入位置
-        self.count = 0
+        self.head = self.count = 0
+        self._unordered_left = 0
+        self.revision = 0
+        self._lock = threading.Lock()
 
     def append(self, t: float, value: float) -> None:
-        self.t[self.head] = t
-        self.v[self.head] = value
-        self.head = (self.head + 1) % self.capacity
-        self.count = min(self.count + 1, self.capacity)
+        with self._lock:
+            if not math.isfinite(t) or (self.count and t < self.t[self.head-1]):
+                self._unordered_left = self.capacity
+            elif self._unordered_left:
+                self._unordered_left -= 1
+            self.t[self.head] = t
+            self.v[self.head] = value
+            self.head = (self.head + 1) % self.capacity
+            self.count = min(self.count + 1, self.capacity)
+            self.revision += 1
 
     def clear(self) -> None:
-        self.t[:] = np.nan
-        self.v[:] = np.nan
-        self.head = 0
-        self.count = 0
+        with self._lock:
+            self.t[:] = np.nan
+            self.v[:] = np.nan
+            self.head = self.count = self._unordered_left = 0
+            self.revision += 1
 
     def last(self) -> float:
-        if self.count == 0:
-            return math.nan
-        idx = (self.head - 1) % self.capacity
-        return float(self.v[idx])
+        return float(self.v[self.head-1]) if self.count else math.nan
 
     def last_sample(self) -> tuple[float, float]:
-        if self.count == 0:
+        if not self.count:
             return math.nan, math.nan
-        idx = (self.head - 1) % self.capacity
-        return float(self.t[idx]), float(self.v[idx])
+        i = self.head - 1
+        return float(self.t[i]), float(self.v[i])
 
     def series(self, tail_seconds: float) -> tuple[np.ndarray, np.ndarray]:
-        """按时间倒取最近 tail_seconds 的数据，按时间升序返回。"""
-        if self.count == 0:
-            return self.t[:0], self.v[:0]
-        if self.count < self.capacity:
-            t_all, v_all = self.t[:self.head], self.v[:self.head]
-        else:
-            # 双段拼接比 roll 的索引重排少一次整块拷贝。
-            t_all = np.concatenate((self.t[self.head:], self.t[:self.head]))
-            v_all = np.concatenate((self.v[self.head:], self.v[:self.head]))
-        t_end = t_all[-1]
-        if not math.isnan(t_end):
-            mask = t_all >= (t_end - tail_seconds)
-            t_all, v_all = t_all[mask], v_all[mask]
-        return t_all, v_all
+        """有序时先定位可见起点，再复制窗口。回放乱序时沿用逐点筛选。"""
+        with self._lock:
+            h = self.head
+            if not self.count:
+                return self.t[:0], self.v[:0]
+            start = self.t[h-1] - tail_seconds
+            split = self.count == self.capacity and h != 0
+            end = self.capacity if self.count == self.capacity and not h else h
+            if self._unordered_left:
+                t, v = self.t[:end], self.v[:end]
+                if split:
+                    t = np.concatenate((self.t[h:], t))
+                    v = np.concatenate((self.v[h:], v))
+                if math.isnan(start):
+                    return t.copy(), v.copy()
+                keep = t >= start
+                return t[keep], v[keep]
+            if split and self.t[-1] >= start:
+                i = h + self.t[h:].searchsorted(start)
+                return (np.concatenate((self.t[i:], self.t[:h])),
+                        np.concatenate((self.v[i:], self.v[:h])))
+            i = self.t[:end].searchsorted(start)
+            return self.t[i:end].copy(), self.v[i:end].copy()
 
 
 def peak_decimate(t: np.ndarray, v: np.ndarray, max_pts: int):
-    """保峰抽稀：每 bin 取 min/max 两点，NaN 用 fmin/fmax 保留断口。
-
-    为什么必须自己抽：pyqtgraph 的 autoDownsample 发生在 paint 内部，而且
-    每帧都要对**交给它的原始数组**做一遍裁剪/降采样（O(n)，与最终画出多少点
-    无关）。120s 窗口 150Hz = 18000 点/曲线，20 条曲线每帧就是 36 万点的
-    Python/NumPy 处理——实测 paint 27ms（37FPS）。在这里先抽到 ~2 点/像素，
-    pyqtgraph 只需处理 ~1800 点，paint 降到 13ms 以下（>75FPS）。
-    保峰（min/max 包络）保证不会把拉力尖峰、编码器跳变画丢。
-    """
+    """按采样顺序保留各段极值及其原始时间，不能把两点挪到同一个合成时间。"""
     n = t.size
     if n <= max_pts or max_pts < 4:
         return t, v
@@ -615,18 +600,24 @@ def peak_decimate(t: np.ndarray, v: np.ndarray, max_pts: int):
     if m < step * 2:
         return t, v
     block_v = v[:m].reshape(-1, step)
-    lo = np.fmin.reduce(block_v, axis=1)
-    hi = np.fmax.reduce(block_v, axis=1)
-    dt = (t[1] - t[0]) if n > 1 else 1.0
-    tb = t[:m:step] + (step - 1) * 0.5 * dt
-    x = np.repeat(tb, 2)
-    y = np.empty(lo.size * 2, dtype=v.dtype)
-    y[0::2] = lo
-    y[1::2] = hi
-    if m < n:                       # 余段原样接上，避免末尾掉点
-        x = np.concatenate((x, t[m:]))
-        y = np.concatenate((y, v[m:]))
-    return x, y
+    # 无效点是断线标记。保留原序列，交给绘图层按有限值分段。
+    if not np.isfinite(v).all():
+        return t, v
+    base = np.arange(0, m, step)
+    lo = base + block_v.argmin(axis=1)
+    hi = base + block_v.argmax(axis=1)
+    # 常值段保留两端。前后边界也保留，防止末尾的最新读数被省略。
+    hi[lo == hi] += step - 1
+    pairs = np.column_stack((np.minimum(lo, hi), np.maximum(lo, hi))).ravel()
+    parts = [pairs]
+    if pairs[0] != 0:
+        parts.insert(0, [0])
+    if m < n:
+        parts.append(np.arange(m, n))
+    elif pairs[-1] != n - 1:
+        parts.append([n - 1])
+    indices = np.concatenate(parts)
+    return t[indices], v[indices]
 
 
 class SerialRxThread(threading.Thread):
@@ -643,6 +634,34 @@ class SerialRxThread(threading.Thread):
         self.tx_queue: queue.Queue = queue.Queue()
         # 急停专用抢占通道：不走 FIFO，_drain_tx 每次先写它。
         self.tx_priority: queue.Queue = queue.Queue()
+        self._motion_lock = threading.RLock()
+        self._motion = None
+        self.motion_epoch = 0
+        self.block_normal = False
+        # 真实连接在启动时建立专用快照；未启动的内存串口仍可走缓存回放。
+        self.feedback = None
+        self.experiment = None
+        self._encoder_lost = False
+        self.stop_written_at = 0.
+
+    def cancel_motion(self):
+        with self._motion_lock:
+            if self._motion is not None:
+                self._motion[1].record.result = -2
+            self._motion = None
+            self.motion_epoch += 1
+
+    def send_motion(self, frame, epoch, valid_until=math.inf):
+        """只保留本轮最新的完整运动帧。事件表示串口已完整写出。"""
+        with self._motion_lock:
+            if self.block_normal or self.stop_event.is_set() or epoch != self.motion_epoch:
+                return None
+            ticket = threading.Event()
+            ticket.record = force_trace.WriteRecord(time.perf_counter())
+            if self._motion is not None:
+                self._motion[1].record.result = -1
+            self._motion = frame, ticket, valid_until
+            return ticket
 
     def send(self, data: bytes, priority: bool = False) -> bool:
         """把下行帧交给 RX 线程统一写出；priority=True 走急停抢占通道。
@@ -650,13 +669,30 @@ class SerialRxThread(threading.Thread):
         为什么要抢占：STOP 原先和普通运动指令共用一条 FIFO，最坏要排在
         200 帧 0xD3 批量目标之后（约 280ms）才轮得到写出，急停就变成了"慢停"。
         """
-        if self.stop_event.is_set():
-            return False
-        (self.tx_priority if priority else self.tx_queue).put(data)
-        return True
+        with self._motion_lock:
+            if self.stop_event.is_set() or (self.block_normal and not priority):
+                return False
+            (self.tx_priority if priority else self.tx_queue).put(data)
+            return True
+
+    def emergency_stop(self):
+        """与普通帧入队互斥；写串口期间不持锁，禁止排在 STOP 后的旧目标复活。"""
+        with self._motion_lock:
+            self.block_normal = True
+            dropped = self.drop_pending_tx()
+            return self.send(build_stop_cmd(), priority=True), dropped
+
+    def send_hold(self, frame, valid_until):
+        """保持也依赖实测位置，排队超时或被急停取消后不得补发。"""
+        with self._motion_lock:
+            if self.stop_event.is_set() or self.block_normal:
+                return False
+            self.tx_priority.put((self.motion_epoch, valid_until, frame))
+            return True
 
     def drop_pending_tx(self) -> int:
         """丢弃尚未写出的普通下行帧（急停时先清队列，免得旧目标抢先落地）。"""
+        self.cancel_motion()
         dropped = 0
         while True:
             try:
@@ -667,64 +703,146 @@ class SerialRxThread(threading.Thread):
 
     def _drain_tx(self) -> None:
         while True:
+            ticket = None
+            action = None
+            epoch = self.motion_epoch
+            valid_until = math.inf
             try:
-                data = self.tx_priority.get_nowait()      # 急停优先
+                data = self.tx_priority.get_nowait()
+                if isinstance(data, tuple):  # 有时效的保持指令，人工急停仍是裸帧
+                    epoch, valid_until, data = data
+                    action = "HOLD"
+                elif data == build_stop_cmd():
+                    action = "STOP"
             except queue.Empty:
+                if self.block_normal:
+                    return
                 try:
                     data = self.tx_queue.get_nowait()
                 except queue.Empty:
-                    return
+                    with self._motion_lock:
+                        if self._motion is None:
+                            return
+                        epoch = self.motion_epoch
+                        data, ticket, valid_until = self._motion
+                        self._motion = None
+            if action != "STOP" and (self.block_normal or epoch != self.motion_epoch):
+                if ticket is not None:
+                    ticket.record.result = -2
+                continue
+            if time.perf_counter() > valid_until:
+                if ticket is not None:
+                    ticket.record.result = -3
+                self.block_normal = True
+                self.drop_pending_tx()
+                self.out_queue.put(("motion_expired", "运动或保持指令过期，已停止续租"))
+                return
             if self.serial is None:
+                if ticket is not None:
+                    ticket.record.result = -4
                 return
             try:
+                started = time.perf_counter()
                 if self.serial.write(data) != len(data):
-                    self.out_queue.put(("error", "tx write incomplete"))
-                    return
+                    raise OSError("tx write incomplete")
+                if action:
+                    written = time.perf_counter()
+                    if action == "STOP":
+                        self.stop_written_at = written
+                    self.out_queue.put(("safety_tx", written, action))
+                    experiment = self.experiment
+                    if experiment is not None:
+                        experiment.event(action + "_WRITTEN", dict(written_s=written))
+                if ticket is not None:
+                    ticket.record.written = time.perf_counter()
+                    ticket.record.result = 2
+                    ticket.set()
+                    if self.feedback is not None:
+                        self.feedback.motion_written(ticket.record.written - started,
+                                                     started - ticket.record.queued)
             except (serial.SerialException, OSError) as exc:
-                self.out_queue.put(("error", f"tx failed: {exc}"))
+                if ticket is not None:
+                    ticket.record.result = -4
+                self.block_normal = True
+                self.drop_pending_tx()
+                self.error = f"{action or '串口'} 写出失败，设备状态未知：{exc}"
+                self.out_queue.put(("error", self.error))
+                self.stop_event.set()
                 return
 
     def run(self) -> None:
+        self.feedback = WristRxFeedback()
         try:
-            # 读超时 10ms：RX 线程每轮先 _drain_tx，急停等待上限由此决定
-            # （原 50ms → 急停最坏要多等 50ms 才被写出）。
-            self.serial = serial.Serial(port=self.port, baudrate=BAUDRATE, timeout=0.01)
+            # 无数据只等待首字节。短超时让同一线程及时检查优先下行。
+            self.serial = serial.Serial(port=self.port, baudrate=BAUDRATE, timeout=0.002,
+                                        write_timeout=SERIAL_WRITE_TIMEOUT_S)
         except serial.SerialException as exc:
             self.error = str(exc)
+            self.stop_event.set()
             self.out_queue.put(("error", str(exc)))
             return
         decoder = FrameDecoder(PROTOCOL_HEADER, PROTOCOL_TAIL)
         while not self.stop_event.is_set():
             self._drain_tx()
-            try:
-                chunk = self.serial.read(4096)
-            except (serial.SerialException, OSError) as exc:
-                self.out_queue.put(("error", str(exc)))
+            if self.stop_event.is_set():
                 break
-            if not chunk:
-                continue
-            for packet_type, payload in decoder.feed(chunk):
-                body = payload[:-P4_TIMESTAMP_BYTES] if len(payload) >= P4_TIMESTAMP_BYTES else payload
-                self._dispatch(packet_type, body)
+            try:
+                started = time.perf_counter()
+                chunk = self.serial.read(min(4096, self.serial.in_waiting or 1))
+                received = time.perf_counter()
+                self.feedback.read_done(received - started, len(chunk), self.out_queue.qsize())
+                for packet_type, payload in decoder.feed(chunk):
+                    body, p4_ms = payload, None
+                    if len(payload) >= P4_TIMESTAMP_BYTES:
+                        body = payload[:-P4_TIMESTAMP_BYTES]
+                        p4_ms = int.from_bytes(payload[-P4_TIMESTAMP_BYTES:], "big")
+                    self._dispatch(packet_type, body, received, p4_ms)
+            except Exception as exc:
+                # 解包异常和串口读失败均不得留下可写的旧运动帧。
+                self.error = f"rx failed: {exc}"
+                self.block_normal = True
+                self.stop_event.set()
+                self.drop_pending_tx()
+                self.out_queue.put(("error", self.error))
+                break
         # 退出前把已排队的下行（如断开时的恢复掩码/STOP）写完再关串口。
-        self._drain_tx()
+        if self.error is None:
+            self._drain_tx()
         try:
             self.serial.close()
         except Exception:
             pass
 
-    def _dispatch(self, packet_type: int, body: bytes) -> None:
-        now = time.monotonic()
+    def _dispatch(self, packet_type: int, body: bytes, now=None, p4_ms=None) -> None:
+        if now is None:
+            now = time.perf_counter()
+        live = self.feedback
+        experiment = self.experiment
         if packet_type == PACKET_TYPE_ENCODER_RAW and len(body) >= ENCODER_COUNT * 2:
             vals = [(body[i * 2] << 8) | body[i * 2 + 1] for i in range(ENCODER_COUNT)]
-            # 断连哨兵按需求显示为 0；在线列的 ○/● 仍可区分真实零位与断连。
-            vals = [0 if v == DISCONNECT_SENTINEL else v for v in vals]
-            self.out_queue.put(("enc_raw", now, vals))
+            vals = [math.nan if v == DISCONNECT_SENTINEL else v for v in vals]
+            if live is not None:
+                filtered = live.encoder(now, vals, p4_ms)
+                lost = None in filtered
+                if lost and not self._encoder_lost:
+                    self.cancel_motion()
+                self._encoder_lost = lost
+                self.out_queue.put(("enc_raw", now, vals, filtered))
+            else:
+                self.out_queue.put(("enc_raw", now, vals))
+            if experiment is not None:
+                seq = live.frame_sequences()[1] if live is not None else None
+                experiment.put("encoder", now, (p4_ms, seq, *vals))
         elif packet_type == PACKET_TYPE_SERVO_ANGLE:
             angles = parse_servo_angle_packet(body)
             if angles:
+                if live is not None:
+                    live.position(now, angles, p4_ms)
                 self.out_queue.put(("servo_abs", now, [angles[i] for i in SERVO_TARGETS]))
                 self.out_queue.put(("servo_abs_all", now, angles))
+                if experiment is not None:
+                    seq = live.frame_sequences()[0] if live is not None else None
+                    experiment.servo(now, p4_ms, "abs", tuple(angles[i] for i in SERVO_TARGETS), seq)
         elif packet_type == PACKET_TYPE_PROTO_ACK:
             ack = parse_proto_ack(body)
             if ack:
@@ -741,6 +859,8 @@ class SerialRxThread(threading.Thread):
             raws = parse_servo_raw_packet(body)
             if raws:
                 self.out_queue.put(("servo_raw", now, [raws[i] for i in SERVO_TARGETS]))
+                if experiment is not None:
+                    experiment.servo(now, p4_ms, "raw", tuple(raws[i] for i in SERVO_TARGETS))
         elif packet_type == PACKET_TYPE_SERVO_LOGICAL_RANGE:
             rng = parse_servo_logical_range_packet(body)
             if rng:
@@ -752,24 +872,37 @@ class SerialRxThread(threading.Thread):
             telem = parse_servo_telem_packet(body)
             if telem:
                 speeds, loads, currents, volts, temps = telem
-                self.out_queue.put(("servo_telem", now, {
+                if live is not None:
+                    live.speed(now, (speeds[i] for i in SERVO_TARGETS))
+                fields = {
                     "speed": [speeds[i] for i in SERVO_TARGETS],
                     "load": [loads[i] for i in SERVO_TARGETS],
                     "current": [currents[i] for i in SERVO_TARGETS],
                     "volt": [volts[i] / 10.0 for i in SERVO_TARGETS],
                     "temp": [float(temps[i]) for i in SERVO_TARGETS],
-                }))
+                }
+                self.out_queue.put(("servo_telem", now, fields))
+                if experiment is not None:
+                    experiment.servo(now, p4_ms, "telem", tuple(
+                        value for k in wrist_experiment.SERVO_FIELDS[2:] for value in fields[k]))
         elif packet_type == PACKET_TYPE_FAULT_STATUS:
             fault = parse_fault_status_packet(body)
             if fault:
-                mask, loads = fault
+                mask, loads, hw_status = fault
+                if live is not None:
+                    live.overload(bool(mask))
+                    if mask:
+                        self.cancel_motion()
                 self.out_queue.put(("overload", now, {
                     m: load for m, load in enumerate(loads) if mask & (1 << m)
                 }))
+                if experiment is not None and mask:
+                    experiment.put("event", now, ("P4_OVERLOAD", dict(p4_ms=p4_ms, mask=mask,
+                                                                      loads=loads, status=hw_status)))
         elif packet_type == PACKET_TYPE_SYSTEM_STATUS:
             st = parse_system_status_packet(body)
             if st:
-                self.out_queue.put(("status", now, {
+                info = {
                     "state": st[0],
                     "control_enabled": st[1],
                     "owner": st[2],
@@ -785,7 +918,19 @@ class SerialRxThread(threading.Thread):
                     "pending_generation": st[32] if st[35] else None,
                     "applied_generation": st[33] if st[35] else None,
                     "direct_reject": st[34],
-                }))
+                }
+                if live is not None:
+                    reason = ""
+                    if info["state"] == SYSTEM_STATE_UNCONTROLLABLE:
+                        reason = "P4 不可控"
+                    elif info["faults"] & SYSTEM_FAULT_OVERLOAD:
+                        reason = "P4 舵机过载"
+                    live.status(now, info, reason)
+                    if reason:
+                        self.cancel_motion()
+                        if experiment is not None:
+                            experiment.put("event", now, ("P4_FAULT", dict(info, reason=reason, p4_ms=p4_ms)))
+                self.out_queue.put(("status", now, info))
 
 
 class Channel:
@@ -859,12 +1004,13 @@ class CableCard(QWidget):
         root.addLayout(btns)
 
     def set_row(self, value_html, hist):
-        self.value.setText(value_html)
+        self.set_value(value_html)
         self.spark.set_data(hist)
 
     def set_value(self, value_html):
         """只刷张力大字（走势隐藏时 _refresh 走这里，跳过 spark 绘制）。"""
-        self.value.setText(value_html)
+        if self.value.text() != value_html:
+            self.value.setText(value_html)
 
 
 class RTensionWindow(QWidget):
@@ -963,20 +1109,19 @@ class RTensionWindow(QWidget):
         w.tension_fmin_edit.setFixedWidth(64)
         w.tension_fmin_edit.setInputMethodHints(Qt.ImhDigitsOnly | Qt.ImhLatinOnly)
         bar.addWidget(w.tension_fmin_edit)
-        bar.addWidget(QLabel("过载N"))
+        bar.addWidget(QLabel("直停N"))
         w.tension_fmax_edit = QLineEdit()
-        w.tension_fmax_edit.setPlaceholderText("f_max")
+        w.tension_fmax_edit.setReadOnly(True)
+        w.tension_fmax_edit.setToolTip("实际直停上限，请在主窗对应模式中修改。任一缆超出即请求 STOP 断力矩。")
         w.tension_fmax_edit.setFixedWidth(64)
         w.tension_fmax_edit.setInputMethodHints(Qt.ImhDigitsOnly | Qt.ImhLatinOnly)
         bar.addWidget(w.tension_fmax_edit)
         # 守卫阈值跨重启持久化：回填上次存档 + 输入实时镜像（控件每次重建，
         # 文本真身存 scope._tension_guard_saved，随布局 JSON 落盘）。
         w.tension_fmin_edit.setText(w._tension_guard_saved.get("f_min", ""))
-        w.tension_fmax_edit.setText(w._tension_guard_saved.get("f_max", ""))
+        w._publish_limits()
         w.tension_fmin_edit.textChanged.connect(
             lambda s: w._set_tension_guard_saved("f_min", s))
-        w.tension_fmax_edit.textChanged.connect(
-            lambda s: w._set_tension_guard_saved("f_max", s))
         bar.addStretch(1)
         # 张力走势开关（2026-11-04 用户需求）：缆卡迷你走势自选看不看。
         # 关=只刷张力大字（省 3×1500 点/60Hz 绘制），记录缓冲不受影响。
@@ -1084,12 +1229,14 @@ class RTensionWindow(QWidget):
 
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh)
-        # 60Hz 拉满：单次 _refresh 实测 0.03–0.2ms，60Hz 也只占 GUI 线程个位数百分比。
-        # （之前设的 20Hz 是给「降档」留的余量，现在改成按需降，见 _apply_run_prio）
+        # 力状态导出跟随原定时器。显示按可见页面和实际经过的时间单独调度。
+        self._last_page = None
+        self._next_panel = self._next_trend = 0.
         self._timer.start(16)
 
     def _on_trend_show(self, on: bool) -> None:
         """缆卡张力走势开关：只控可见性/绘制；张力记录、守卫、数值刷新不受影响。"""
+        self._next_trend = 0.
         self.scope._tension_trend_on = on
         self._apply_trend_visible()
         self.scope._save_layout()
@@ -1198,7 +1345,7 @@ class RTensionWindow(QWidget):
         self.rope_summary = QLabel(" ")
         self.rope_summary.setObjectName("muted")
         box.addWidget(self.rope_summary)
-        self._rope_frame = 0
+        self._next_badge = 0.
         # τ 与 t 分两行（2026-11-04 截图复核：|τ|>100 mN·m 时三项挤一行会被
         # 400px 卡宽裁尾，"−174.2 mN·m" 显示成 "−174."）。
         tau_row = QHBoxLayout()
@@ -1279,18 +1426,19 @@ class RTensionWindow(QWidget):
                 plt.getAxis(ax).setTextPen(fg)
             return plt
 
+        width = 2 if pg.getConfigOption("antialias") else 1
         # 图 1：τ 双向（同单位 mN·m 共轴，双色）
         self._tau_plot = _mk_plot("τ  mN·m")
         self._tau_c_roll = self._tau_plot.plot(
-            pen=pg.mkPen(AT.T("accent"), width=2), name="ROLL")
+            pen=pg.mkPen(AT.T("accent"), width=width), name="ROLL")
         self._tau_c_pitch = self._tau_plot.plot(
-            pen=pg.mkPen(AT.T("good"), width=2), name="PITCH")
+            pen=pg.mkPen(AT.T("good"), width=width), name="PITCH")
         self._tau_plot.addLegend(offset=(8, 8))
         self._tau_plot.setMinimumHeight(110)
         # 图 2：张紧 t（N）——与 τ **左右并排**一行（方案二改，2026-11-04）：
         # 纵向只占一张图的高度，小屏不再被两图叠放吃掉。
         self._t_plot = _mk_plot("t  N")
-        self._t_curve = self._t_plot.plot(pen=pg.mkPen(AT.T("accent2"), width=2))
+        self._t_curve = self._t_plot.plot(pen=pg.mkPen(AT.T("accent2"), width=width))
         self._t_plot.setMinimumHeight(110)
         plots_row = QHBoxLayout()
         plots_row.setSpacing(10)
@@ -1303,7 +1451,8 @@ class RTensionWindow(QWidget):
         # 数据行缓冲：(t_rel, τR, τP, t)，缺量记 NaN；60s @60Hz
         self._force_rows = deque(maxlen=3600)
         self._force_t0 = None
-        self._force_plot_frame = 0
+        self._next_force_plot = 0.
+        self._last_force_data = None
 
         btn_row = QHBoxLayout()
         exp_btn = QPushButton("💾 导出 CSV")
@@ -1311,10 +1460,13 @@ class RTensionWindow(QWidget):
         btn_row.addWidget(exp_btn)
         diag_btn = QPushButton("🔬 诊断 CSV")
         diag_btn.setToolTip(
-            "导出 20 Hz 诊断数据到 run_data/scope_exports/：\n"
+            "手动导出诊断数据到 run_data/scope_exports/：\n"
             "· 位置模式 → diag_pos_*.csv（角度/目标角/下发 counts/实测 counts，调 PID 用）\n"
-            "· 力控/张力 → diag_*.csv（位姿 + 三缆张力 + τ + 预紧 + 下发 trim）\n"
-            "缓冲约 25 分钟；每次起环清空。")
+            "· 力矩/阻抗 → 逐拍诊断，含前馈、张力目标、反馈收帧与串口写出时间\n"
+            "· 张力/张紧 → diag_*.csv（20 Hz）\n"
+            "· 混合 → diag_c1_position_*.csv（逐拍）\n"
+            "每次起环清空手动导出缓存。3 万行约可存 5 分钟（100 Hz）或 25 分钟（20 Hz）。\n"
+            "独立自动记录见 run_data/experiments/，不受上述缓存限制。")
         diag_btn.clicked.connect(lambda: self.scope._export_diag_csv())
         btn_row.addWidget(diag_btn)
         btn_row.addStretch(1)
@@ -1329,6 +1481,7 @@ class RTensionWindow(QWidget):
     def _on_force_plot_show(self, on: bool) -> None:
         """显示曲线开关：只控可见性（数据记录/CSV 不受影响）；同时动态切卡
         高度封顶（显示=280 / 隐藏=110），隐藏时不给空卡留 170px 白空间。"""
+        self._next_force_plot = 0.
         self._tau_plot.setVisible(on)
         self._t_plot.setVisible(on)
         self.force_curve_card.setMaximumHeight(280 if on else 110)
@@ -1356,19 +1509,29 @@ class RTensionWindow(QWidget):
         if getattr(self.scope, "tension_status", None) is not None:
             self.scope.tension_status.setText(msg)
 
-    def _update_force_plots(self, t_rel, tau_r, tau_p, t_v) -> None:
-        """每帧压一行历史；重绘 20Hz（GL 后可承受；数据仍 60Hz 全量入缓冲，
-        CSV 导出不受影响）。"""
+    def _record_force(self, now, tau_r, tau_p, t_v):
+        """每次定时器触发都记录，即使当前页或曲线不可见。"""
+        if self._force_t0 is None:
+            self._force_t0 = now
+        t_rel = now - self._force_t0
         self._force_rows.append((t_rel,
                                  tau_r if tau_r is not None else math.nan,
                                  tau_p if tau_p is not None else math.nan,
                                  t_v if t_v is not None else math.nan))
-        self._force_plot_frame += 1
-        if self._force_plot_frame % 3:
+        if tau_r is not None:
+            self._last_force_data = t_rel
+
+    def _update_force_plots(self, now):
+        if (not self.force_plot_show.isChecked() or now < self._next_force_plot
+                or self._last_force_data is None):
             return
-        if not self.force_plot_show.isChecked():
-            return                      # 关=只记录不画（CSV 全量不受影响）
-        arr = np.array(self._force_rows)
+        self._next_force_plot = now + 1 / 15
+        start = max(0., self._force_rows[-1][0] - 30.)
+        if self._last_force_data < start:
+            self._last_force_data = None  # 最后一个有效点移出后清图一次
+        # 导出保留全历史。图上只送最近 30 s，避免窗外旧峰挤压当前波形。
+        rows = np.asarray(self._force_rows, dtype=float)
+        arr = rows[rows[:, 0].searchsorted(start):]
         t_x = arr[:, 0]
         self._tau_c_roll.setData(t_x, arr[:, 1])
         self._tau_c_pitch.setData(t_x, arr[:, 2])
@@ -1467,30 +1630,60 @@ class RTensionWindow(QWidget):
         self._len_body.setVisible(not folded)
         self.len_fold_btn.setText("▸" if folded else "▾")
 
-    # ---------- 60Hz 刷新 ----------
     def _refresh(self):
         w = self.scope
-        last = getattr(w, "_tension_last", None)
+        now = time.perf_counter()
+        last = w._tension_last
         fvals = last[1] if last is not None else None
-        stale = last is None or (time.monotonic() - last[0]) * 1000.0 > 500.0
+        stale = last is None or (now - last[0]) * 1000.0 > STALE_MS
+        pose = w._r_at_current()
+        tau_r_v = tau_p_v = t_v = n = None
+        if (not stale and pose is not None
+                and all(math.isfinite(f) and f >= F_SENSOR_MIN_N for f in fvals)):
+            _, _, out, roll_rad, pitch_rad = pose
+            forces = tuple(max(0., v) for v in fvals)
+            tau_r_v, tau_p_v = model_to_ui_torque(
+                *(1000 * sum(a * f for a, f in zip(row, forces)) for row in out.r_m))
+            n = positive_null_direction(roll_rad, pitch_rad, out_model=out)
+            if n is not None:
+                t_v = sum(f * k for f, k in zip(forces, n))
+        self._record_force(now, tau_r_v, tau_p_v, t_v)
+
+        if not self.isVisible() or self.isMinimized():
+            self._last_page = None
+            return
+        page = self.tabs.currentIndex()
+        if page != self._last_page:
+            self._last_page = page
+            self._next_panel = self._next_trend = self._next_force_plot = self._next_badge = 0.
+        if page == 2:
+            self.estimate_panel.refresh(pose)
+            return
+        if page == 0:
+            self._update_force_plots(now)
+        if now < self._next_panel:
+            return
+        self._next_panel = now + (1 / 15 if page == 1 else .030)
+        if page == 1:
+            self._refresh_channels()
+            return
+        self._refresh_main(now, pose, fvals, stale, tau_r_v, tau_p_v, n, t_v)
+
+    def _refresh_main(self, now, pose, fvals, stale, tau_r_v, tau_p_v, n, t_v):
+        w = self.scope
         fmin_eff, fmax_eff, _ok = w._effective_flimits()
         fmin = fmin_eff if fmin_eff > 0 else None
-        fmax = fmax_eff
+        thresholds = w._tension_limits()
+        fmax = thresholds.stop if thresholds else None
 
         # R(0°) 零位参考是常量（CAD 几何固定），60Hz 每帧算两次纯属浪费 → 实例缓存
         if getattr(self, "_ref_cache", None) is None:
             self._ref_cache = wrist_eval(0.0, 0.0)
         ref = ref_len = self._ref_cache
 
-        pose = w._r_at_current()
-        self.estimate_panel.refresh(pose)
-        if pose is not None:
-            roll_deg, pitch_deg, out, roll_rad, pitch_rad = pose
-        else:
-            roll_deg = pitch_deg = out = None
-
         # R 矩阵表（主角）：当前值 + 位姿 + R(0) 参考
         if pose is not None:
+            roll_deg, pitch_deg, out, _, _ = pose
             self.pose_label.setText(f"@ {roll_deg:+.1f}° / {pitch_deg:+.1f}°")
             self.pose_roll.setText(f"ROLL {roll_deg:+6.2f}°")
             self.pose_pitch.setText(f"PITCH {pitch_deg:+6.2f}°")
@@ -1511,26 +1704,12 @@ class RTensionWindow(QWidget):
                     self.r_cells[row][col].setText("--")
             self.r_ref.setText("R(θ)：等待 J16/J17 位姿（未归零或磁编无数据）")
 
-        # 绳长表：ROLL 段 / PITCH 段 / 两段合计 / Δ vs 零位（Δ = 前馈用的 dl）
-        if pose is not None:
-            for i in range(3):
-                sr = out.s_m[ROLL][i] * 1000.0
-                sp = out.s_m[PITCH][i] * 1000.0
-                dsum = ((out.s_m[ROLL][i] + out.s_m[PITCH][i])
-                        - (ref_len.s_m[ROLL][i] + ref_len.s_m[PITCH][i])) * 1000.0
-                texts = (f"{sr:8.2f}", f"{sp:8.2f}", f"{sr + sp:8.2f}", f"{dsum:+8.2f}")
-                for cell, txt in zip(self.len_cells[i], texts):
-                    cell.setText(txt)
-            self.len_ref.setText(
-                "l(0°) 两段合计  " + "   ".join(
-                    f"C{i + 1}={(ref_len.s_m[ROLL][i] + ref_len.s_m[PITCH][i]) * 1000.0:6.2f}"
-                    for i in range(3)))
-        else:
-            for i in range(3):
-                for cell in self.len_cells[i]:
-                    cell.setText("--")
-            self.len_ref.setText("绳长：等待 J16/J17 位姿（未归零或磁编无数据）")
+        if not w._tension_len_folded:
+            self._refresh_lengths(pose, ref_len)
 
+        draw_trend = self.trend_show.isChecked() and now >= self._next_trend
+        if draw_trend:
+            self._next_trend = now + 1 / 15
         # 缆卡
         for i, card in enumerate(self.cards):
             # CH 下拉与 scope 映射同步（外部恢复布局时）
@@ -1549,7 +1728,9 @@ class RTensionWindow(QWidget):
             if stale:
                 color, tag = AT.T("dim"), "（旧）"
             elif fmax is not None and v_abs > fmax:
-                color, tag = AT.T("bad"), "（过载）"
+                color, tag = AT.T("bad"), "（超直停值）"
+            elif thresholds and v_abs > thresholds.working:
+                color, tag = AT.T("warn"), "（超工作值）"
             elif fmin is not None and v_abs < fmin:
                 color, tag = AT.T("warn"), "（松绳）"
             else:
@@ -1557,30 +1738,24 @@ class RTensionWindow(QWidget):
             value_html = (f"<span style='color:{color}'>{v:+7.2f} N</span>"
                           f"<span style='color:{AT.T('muted')};font-size:11px'>{tag}</span>")
             # 逐缆力臂/τ文本已删（用户 2026-11-03 要求），只画张力+章+走势
-            if self.trend_show.isChecked():
-                hist = w._tension_hist_disp[i]  # 显示缓冲已 1/5 抽稀（1500 点=30s）
-                card.set_row(value_html, list(hist))
+            if draw_trend:
+                card.set_row(value_html, w._tension_hist_disp[i])
             else:
                 card.set_value(value_html)      # 走势隐藏：只刷大字，省绘制
             # 逐缆状态章（REVIEW P0-1/P1-3 修复：stale 判无数据与徽章一致；
             # 三处判定统一走 cable_state 共享 0.05N 滞回）
-            _st_c, _chip = cable_state(v_abs, fmin, fmax, stale)
+            _st_c, _chip = cable_state(v_abs, fmin, fmax_eff, stale)
+            if not stale and thresholds and v_abs > thresholds.stop:
+                _chip = "🔴 超直停上限"
+            elif not stale and thresholds and v_abs >= thresholds.working:
+                _chip = "🟡 达到张力上限"
             card.chip.setText(_chip)
 
-        # τ 双向 + 张紧 t（力状态汇总）+ t 的三缆分配 + 曲线推数（同一份数值）
-        tau_r_v = tau_p_v = t_v = None
-        if fvals is not None and pose is not None:
-            # **2026-11-23：观测台这块原来没做 roll 换号** → 显示的是模型系，
-            # 与状态行/曲线（UI 系）反号。用户实测"C2 加、τ ROLL 减小"就是这个。
-            # 现在统一走 `w._roll_tau_sign()`（界面「τ方向」可翻转），单位 mN·m。
-            _s_r = w._roll_tau_sign()
-            tau_r_v = _s_r * sum(out.r_m[ROLL][i] * fvals[i] for i in range(3)) * 1000.0
-            tau_p_v = sum(out.r_m[PITCH][i] * fvals[i] for i in range(3)) * 1000.0
+        # 数字、曲线与导出共用本次快照。
+        if tau_r_v is not None:
             self.tau_roll.setText(f"{tau_r_v:+8.1f} mN·m")
             self.tau_pitch.setText(f"{tau_p_v:+8.1f} mN·m")
-            n = positive_null_direction(roll_rad, pitch_rad, out_model=out)
             if n is not None:
-                t_v = sum(fvals[i] * n[i] for i in range(3))
                 tb = w._t_bound_note()
                 self.preload.setText(f"{t_v:6.2f} N" + (f"  {tb}" if tb else ""))
                 self.t_alloc.setText(
@@ -1597,16 +1772,20 @@ class RTensionWindow(QWidget):
             self.t_alloc.setText(" ")
 
         # 绳状态徽章 + 汇总（15Hz 节流；阈值/恢复标志同源于 effective/控制）
-        self._rope_frame += 1
-        if self._rope_frame % 4 == 1:
+        if now >= self._next_badge:
+            self._next_badge = now + 1 / 15
             f_for_state = None if (fvals is None or stale) else fvals
             st, txt = rope_state(f_for_state, fmin_eff, fmax_eff,
                                  recovery=getattr(w, "_force_recovery", False))
+            if thresholds is None:
+                txt = "⚠ 张力阈值非法"
+            elif f_for_state is not None and thresholds.exceeded(f_for_state):
+                txt = "🔴 超直停上限"
             self.rope_badge.setText(f"<b>{txt}</b>")
             if f_for_state is None:
                 self.rope_summary.setText(" ")
             else:
-                sts = [cable_state(f_for_state[i], fmin, fmax, False)[0]
+                sts = [cable_state(f_for_state[i], fmin, fmax_eff, False)[0]
                        for i in range(3)]
                 lo = [i for i in range(3) if sts[i] == "slack"]
                 hi = [i for i in range(3) if sts[i] == "over"]
@@ -1617,13 +1796,30 @@ class RTensionWindow(QWidget):
                         "、".join(f"C{i+1}" for i in hi) or "无",
                         "、".join(f"C{i+1}" for i in ok) or "无"))
 
-        # 力状态曲线（pyqtgraph 带轴）：每帧一行（缺量 NaN），隔帧刷图
-        if self._force_t0 is None:
-            self._force_t0 = time.monotonic()
-        self._update_force_plots(time.monotonic() - self._force_t0,
-                                 tau_r_v, tau_p_v, t_v)
+    def _refresh_lengths(self, pose, ref_len):
+        if pose is not None:
+            out = pose[2]
+            # ROLL 段 / PITCH 段 / 两段合计 / Δ vs 零位
+            for i in range(3):
+                sr = out.s_m[ROLL][i] * 1000.0
+                sp = out.s_m[PITCH][i] * 1000.0
+                dsum = ((out.s_m[ROLL][i] + out.s_m[PITCH][i])
+                        - (ref_len.s_m[ROLL][i] + ref_len.s_m[PITCH][i])) * 1000.0
+                texts = (f"{sr:8.2f}", f"{sp:8.2f}", f"{sr + sp:8.2f}", f"{dsum:+8.2f}")
+                for cell, txt in zip(self.len_cells[i], texts):
+                    cell.setText(txt)
+            self.len_ref.setText(
+                "l(0°) 两段合计  " + "   ".join(
+                    f"C{i + 1}={(ref_len.s_m[ROLL][i] + ref_len.s_m[PITCH][i]) * 1000.0:6.2f}"
+                    for i in range(3)))
+        else:
+            for i in range(3):
+                for cell in self.len_cells[i]:
+                    cell.setText("--")
+            self.len_ref.setText("绳长：等待 J16/J17 位姿（未归零或磁编无数据）")
 
-
+    def _refresh_channels(self):
+        w = self.scope
         # CH1-8 原始条（映射通道着缆色）
         raws = getattr(w, "_tension_raws_last", None)
         if raws is not None:
@@ -2024,7 +2220,7 @@ _TIMER_PERIOD_LOCKED = []   # 是否已 timeBeginPeriod，退出时对称释放
 
 
 def harden_process_timing() -> None:
-    """抬高系统时钟精度并关闭 Windows 电源节流。
+    """为当前进程请求高精度计时，避免 Windows 在窗口不可见时忽略该请求。
 
     为什么需要（2026-12-07 ZNSV Studio 实测）：
       1) Windows 默认时钟节拍 15.6ms，1ms 定时器会被量化成 ~64Hz；
@@ -2047,12 +2243,16 @@ def harden_process_timing() -> None:
             _fields_ = [('Version', ctypes.c_uint),
                         ('ControlMask', ctypes.c_uint),
                         ('StateMask', ctypes.c_uint)]
-        # Version=1, ControlMask=EXECUTION_SPEED, StateMask=0 -> 禁用节流
-        state = _State(1, 1, 0)
+        # 仅当前进程。Win11 遮挡窗口后仍可能忽略上面的 timeBeginPeriod，
+        # 使短等待变成约 15.6 ms。老系统不识别该位时仍沿用原有设置。
+        execution_speed = 0x1
+        ignore_timer_resolution = 0x4
         kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        # -1 = 当前进程
-        kernel32.SetProcessInformation(ctypes.c_void_p(-1), 4,
-                                       ctypes.byref(state), ctypes.sizeof(state))
+        for mask in (execution_speed | ignore_timer_resolution, execution_speed):
+            state = _State(1, mask, 0)
+            if kernel32.SetProcessInformation(ctypes.c_void_p(-1), 4,
+                                              ctypes.byref(state), ctypes.sizeof(state)):
+                break
     except Exception:
         pass  # 老系统没有该 API，忽略
 
@@ -2078,6 +2278,67 @@ def install_no_wheel_guard(app=None) -> None:
     app._no_wheel_guard = guard
 
 
+class _PausedReadout(QTableWidget):
+    """暂停读数占用通道树下方的固定区域，移动游标不改变图区尺寸。"""
+
+    def __init__(self):
+        super().__init__(0, 3)
+        self.setHorizontalHeaderLabels(["通道", "原值", "采样时间"])
+        self.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.setSelectionMode(QTableWidget.NoSelection)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setShowGrid(False)
+        self.setAlternatingRowColors(True)
+        self.setWordWrap(False)
+        self.setIconSize(QSize(8, 8))
+        self.setStyleSheet(f"QTableWidget {{ font: 11px '{AT.MONO_FAMILY}'; }}"
+                           "QHeaderView::section { padding: 3px 2px; font-size: 11px; }")
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.verticalHeader().hide()
+        self.verticalHeader().setMinimumSectionSize(18)
+        self.verticalHeader().setDefaultSectionSize(22)
+        header = self.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        self._channels = ()
+        self.setFixedHeight(0)
+
+    def set_channels(self, channels):
+        items = tuple(channels)
+        if items == self._channels:
+            return
+        self._channels = items
+        self.setColumnWidth(1, 46)
+        self.setColumnWidth(2, 82)
+        self.setRowCount(len(items))
+        for row, (name, color) in enumerate(items):
+            label = QTableWidgetItem(name)
+            label.setData(Qt.DecorationRole, QColor(color))
+            label.setToolTip(name)
+            self.setItem(row, 0, label)
+            for col in (1, 2):
+                cell = QTableWidgetItem("—")
+                cell.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.setItem(row, col, cell)
+        height = self.horizontalHeader().sizeHint().height() + 2 * self.frameWidth()
+        self.setFixedHeight(height + min(len(items), 8) * 22 if items else 0)
+
+    def set_values(self, values):
+        if not self._channels:
+            return
+        metrics = self.fontMetrics()
+        for row, (name, _) in enumerate(self._channels):
+            for col, text in enumerate(values.get(name, ("—", "—")), 1):
+                cell = self.item(row, col)
+                if cell.text() != text:
+                    cell.setText(text)
+                    # 大数或长时间戳只在首次超宽时扩列，不随小数位来回抖动。
+                    needed = metrics.horizontalAdvance(text) + 8
+                    if needed > self.columnWidth(col):
+                        self.setColumnWidth(col, needed)
+
+
 class _TimedPlotWidget(pg.PlotWidget):
     """主图控件：始终统计 paint 用时（喂给自适应点数阀门）；MMHAND_FPS=1 时每 2s 打印。
 
@@ -2092,19 +2353,22 @@ class _TimedPlotWidget(pg.PlotWidget):
     paint_ema_ms = 0.0
     last_paint_ms = 0.0
 
-    def add_overlay(self, label: QLabel) -> None:
+    def add_overlay(self, label: QLabel, *, corner=False) -> None:
         label.setParent(self)
         label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         label.setAlignment(Qt.AlignCenter)
         self._overlays = getattr(self, "_overlays", [])
-        self._overlays.append(label)
+        self._overlays.append((label, corner))
         self._place_overlays()
 
     def _place_overlays(self) -> None:
-        for lb in getattr(self, "_overlays", ()):
+        for lb, corner in getattr(self, "_overlays", ()):
             if lb is None:
                 continue
             lb.adjustSize()
+            if corner:
+                lb.move(max(0, self.width() - lb.width() - 12), 10)
+                continue
             lb.move(max(0, (self.width() - lb.width()) // 2),
                     max(0, (self.height() - lb.height()) // 2))
 
@@ -2123,9 +2387,10 @@ class _TimedPlotWidget(pg.PlotWidget):
     def leaveEvent(self, ev):  # noqa: N802
         super().leaveEvent(ev)
         scope = getattr(self, "scope", None)
-        hide = getattr(scope, "_hide_hover", None)
-        if hide is not None:
-            hide()
+        if scope is not None:
+            # 先处理最后一次限流的鼠标事件，避免离开后又出现十字线。
+            scope._mouse_proxy.flush()
+            scope._hide_hover(keep_readout=True)
 
     def paintEvent(self, ev):
         t0 = time.perf_counter()
@@ -2382,8 +2647,7 @@ class _ClLoopThread(QThread):
 
     **为什么存在**：原来闭环由 `QTimer` 驱动，和主图/表格/曲线重绘**在同一个
     GUI 线程**排队；实测控制拍周期 22~28 ms（设计 10 ms）→ 只有 36~44 Hz，
-    `max_step=20 × 44 Hz = 880 c/s` 远低于设计 2000 c/s，"电机变化慢"的一部分
-    就是它。本线程用「绝对时间表 + sleep」调度，抖动约 1 ms，不再受重绘影响。
+    增加了反馈到命令之间的延时。本线程按绝对时间调度，落后时不补发。
 
     **线程安全约定**：
     · 线程里只调 `_cl_tick()`（已把 UI 写操作改成 `_ui_call` 投递）；
@@ -2418,41 +2682,36 @@ class _ClLoopThread(QThread):
             _k32.SetThreadPriority(_k32.GetCurrentThread(), 2)   # HIGHEST
         except Exception:
             pass
-        t_next = time.perf_counter() + period
+        live = getattr(win.rx_thread, "feedback", None)
+        t_next = time.perf_counter()
         while not self._halt:
             if win._cl_stop_request is not None:
                 break
+            started = time.perf_counter()
             try:
                 win._cl_tick()
-            except Exception as exc:       # 线程异常不能静默，交给 GUI 停环
-                win._cl_stop_request = f"控制线程异常：{exc!r}"
+            except Exception as exc:
+                win._stop_closed_loop(f"控制线程异常：{exc!r}")
                 # 2026-11-23：以前只置标志、GUI 没人消费 —— 线程悄悄死掉，
                 # 界面还显示"运行中"，按启动只会动一下。现在写日志 + 走 GUI 停环。
                 try:
                     win._safety("CL_THREAD_DIED", err=repr(exc))
                 except Exception:
                     pass
-                try:
-                    win._ui_call(win._stop_closed_loop,
-                                 f"控制线程异常：{exc!r}", popup=True)
-                except Exception:
-                    pass
                 break
-            now = time.perf_counter()
-            # 2026-11-24：**不追补**。
-            # 旧实现 `t_next += period` 累加欠账：一旦某拍超过 10 ms（GUI 抢
-            # GIL / 串口发送阻塞），`t_next` 就落在过去 → `gap ≤ 0` → 下一拍
-            # **立刻连跑**，用的还是同一个张力样本 → P 作用两遍、连发两帧。
-            # 现场证据（run_data/sine/*.csv）：dt 中位 15~16 ms，且 38% 的相邻
-            # 行时间戳完全相同（连跑），而两行的 trim 不同（确实算了两遍）。
-            # 现在：落后超过一整拍就**重锚**到"现在 + 周期"，绝不连跑两拍。
-            if now - t_next > period:
-                t_next = now + period
-            else:
-                t_next += period
-            gap = t_next - now
-            if gap > 0.0:
+            # 仍按 100 Hz 绝对时钟设截止时间。最后 1/4 周期允许新 ABS 提前唤醒，
+            # 无 ABS 照常执行超时/保护。调度迟到后重锚，避免紧接着补一拍。
+            t_next += period
+            if t_next - started < .75 * period:
+                t_next = started + period
+            if win._cl_stop_request is not None or self._halt:
+                break
+            wake_at = max(started + .75 * period, t_next - .25 * period) if live else t_next
+            gap = wake_at - time.perf_counter()
+            if gap > 0:
                 time.sleep(gap)
+            if live is not None and not self._halt:
+                live.wait_position(win._cl_abs_seq, t_next)
 
 
 class _TensionPollThread(QThread):
@@ -2477,6 +2736,10 @@ class _TensionPollThread(QThread):
         self._stop_event.set()
 
     def _log(self, state, **detail):
+        experiment = getattr(self._win, "_experiment", None)
+        if experiment is not None:
+            experiment.event("TENSION_LINK", dict(port=self._port_name, baud=self._baud,
+                                                  state=state, **detail))
         safety_log("TENSION_LINK", port=self._port_name, baud=self._baud,
                    state=state, **detail)
 
@@ -2551,7 +2814,8 @@ class _TensionPollThread(QThread):
                 healthy_since = now
                 if attempt:
                     self._reconnects += 1
-                self._log("streaming", attempt=attempt, recoveries=self._reconnects)
+                self._log("streaming", attempt=attempt, recoveries=self._reconnects,
+                          **getattr(sensor, "link_stats", dict)())
                 self.link_status = ""
                 attempt = 0
             elif delay != self._retry_initial_s and now - healthy_since >= 3.0:
@@ -2574,6 +2838,29 @@ class ScopeWindow(QMainWindow):
 
     def __init__(self, default_port: str = "COM13"):
         super().__init__()
+        self._feedback_lock = threading.Lock()
+        self._tick = threading.local()
+        self._experiment = None
+        self._experiment_writers = []
+        self._ff_len_ref = None
+        self._geo_rate = LengthRate()
+        self._diag_rate = RateFilter(tau_s=0.03, dt_max=POSE_MAX_S)
+        self._lease_blocked = False
+        self._stop_lock = threading.RLock()
+        self._protect_trip = None
+        self._pending_hold = None
+        self._stop_pending = False
+        self._estop_at = 0.
+        self._stop_ack = None
+        self._published_limits = None
+        self._enabling = False
+        self._cl_active_mask = None
+        self._last_tick_at = 0.0
+        self._tau_trim = [0.0, 0.0]
+        self._last_ticket = None
+        self._entry_ticket = None
+        self._generation_guard = GenerationGuard()
+        self._gain_pending = False
         install_no_wheel_guard()   # 滚轮不得改控制模式/步长/波特率等（全局一次）
         harden_process_timing()    # 时钟精度 1ms + 关闭 EcoQoS，最小化不掉频
         self.setWindowTitle("MMHand 示波器+直控 - 磁编 J00-J20 + M27-M29")
@@ -2587,9 +2874,18 @@ class ScopeWindow(QMainWindow):
         self.channels = {}
         self.rx_queue = queue.Queue()
         self.rx_thread = None
+        self._link_rates = {}
+        self._plot_changes = 0
+        self._plot_change_s = None
         self.connected = False
         self.plot_frozen = False
-        self.t0 = None
+        self._paused_data = {}
+        self._curve_cache = {}
+        self._tension_plot_dirty = False
+        self._plot_end = None
+        self._paused_dirty = False
+        self._hover_series = {}
+        self.t0 = self._session_wall_t0 = None
         self.status_info = {"state": None, "servo_online": 0, "encoder_online": 0, "can_online": 0,
                             "multiturn_unknown": 0, "direct_reject": 0, "control_mode": 0,
                             "control_enabled": 0}
@@ -2652,14 +2948,12 @@ class ScopeWindow(QMainWindow):
         self._tension_poll_timer.setTimerType(Qt.PreciseTimer)
         self._tension_poll_timer.timeout.connect(
             self._timed_slot("tension", self._tension_poll))
-        self._tension_last = None       # (time.monotonic(), [f1,f2,f3]) 绝对张力（守卫用）
+        self._tension_last = None       # (time.perf_counter(), [f1,f2,f3]) 绝对张力（守卫用）
         self._tension_zero = None       # 本地零位 [z1,z2,z3]N | None（仅观测台显示用）
         self._tension_hist = [deque(maxlen=7500) for _ in range(3)]  # 全量历史：7500 帧@250Hz=30s
-        # 显示抽稀缓冲：每 5 帧取 1 → 1500 点=30s。走势刷新直接 list() 这个，
-        # 避免 60Hz×3 卡 ×O(7500) 切片（2026-11-02 张力模式卡死的次因）。
-        self._tension_hist_disp = [deque(maxlen=1500) for _ in range(3)]
+        # Sparkline 只画末尾 240 点，完整历史在上方独立保存。
+        self._tension_hist_disp = [deque(maxlen=240) for _ in range(3)]
         self._tension_feed_count = 0
-        self._tension_arrivals = deque(maxlen=512)  # 高于支持的 250 Hz，供界面统计近一秒
         self._tension_raws_last = None  # 最近一帧 8 通道 raw（观测台 CH 条）
         # 张力 UI 控件在张力·R 观测台打开时才创建；此前置空防 AttributeError。
         self.tension_btn = None
@@ -2670,7 +2964,7 @@ class ScopeWindow(QMainWindow):
         # （2026-11-01 用户报"写入的上限每次重启都是0"——根因=保存清单漏了这两个框）。
         self._tension_guard_saved = {"f_min": "", "f_max": ""}
         # 串口号/波特率同款持久镜像（换 USB 口后不必每次重选）。
-        self._tension_link_saved = {"port": "", "baud": "", "hz": ""}
+        self._tension_link_saved = {"port": "", "baud": "", "hz": f"{TENSION_POLL_HZ:g}"}
         self._tension_estimate_k = ["", ""]  # C2/C3 标定刚度，N/mm
         # 观测台缆卡张力走势显示开关（2026-11-04 用户需求：自选看不看）。
         self._tension_trend_on = True
@@ -2697,6 +2991,7 @@ class ScopeWindow(QMainWindow):
         # 文件只是**可选覆盖**（换卷筒/换线径/需要 δ 时）。放在布局之后载入，
         # 这样「trim方向」已从布局恢复，符号反推用的是最终值。
         self._load_layout()
+        self._publish_limits()
         self._load_wrist_calib(quiet=True)
 
     # ---------- 数据通道 ----------
@@ -2734,6 +3029,17 @@ class ScopeWindow(QMainWindow):
         for i in (1, 2, 3):
             self.channels[f"force_trim_{i}"] = Channel(
                 f"force_trim_{i}", f"C{i} 位置trim", "力控")
+        # 张力环输出分解（2026-12-10 用户要求，直接在界面看）：
+        # 每拍 P 项 / I 项 / D 项各贡献多少 counts。只观测，不参与控制。
+        for i in (1, 2, 3):
+            self.channels[f"force_p_{i}"] = Channel(
+                f"force_p_{i}", f"C{i} P项", "力控分解")
+            self.channels[f"force_i_{i}"] = Channel(
+                f"force_i_{i}", f"C{i} I项", "力控分解")
+            self.channels[f"force_d_{i}"] = Channel(
+                f"force_d_{i}", f"C{i} D项", "力控分解")
+            self.channels[f"force_ff_{i}"] = Channel(
+                f"force_ff_{i}", f"C{i} 前馈", "力控分解")
         self.channels["force_tau_roll_tgt"] = Channel(
             "force_tau_roll_tgt", "τ 目标 ROLL N·m", "力控")
         self.channels["force_tau_pitch_tgt"] = Channel(
@@ -2776,6 +3082,7 @@ class ScopeWindow(QMainWindow):
         self.connect_btn.clicked.connect(self._toggle_connect)
         bar.addWidget(self.connect_btn)
         self.pause_btn = QPushButton("暂停曲线")
+        self.pause_btn.setToolTip("冻结主图并显示原始点。移动鼠标，在左侧查看各通道的原值和采样时间。采集、闭环和记录继续运行。")
         self.pause_btn.clicked.connect(self._toggle_pause)
         bar.addWidget(self.pause_btn)
         # 🔒运行优先（2026-11-03）：闭环运行期间 GUI 降一档（60→30FPS），
@@ -2789,16 +3096,13 @@ class ScopeWindow(QMainWindow):
             "曲线数据照常全量记录，只降显示刷新率；勾上后控制环时间抖动最小。")
         self.runprio_check.toggled.connect(lambda _c=False: self._apply_run_prio())
         bar.addWidget(self.runprio_check)
-        # 🛡 安全保护总开关：**只作用于闭环**。2026-11-03 用户定案——
-        # 直控（点动/Go/斜坡/回零）与一键松绳不做张力检测，张力保护只在闭环。
-        self.safety_check = QCheckBox("🛡 安全保护")
-        self.safety_check.setChecked(True)          # 安全默认：勾选
+        # 只读状态。旧开关一直不参与实际输出，不能让界面暗示可关闭保护。
+        self.safety_check = QCheckBox("闭环张力保护")
+        self.safety_check.setChecked(True)
+        self.safety_check.setEnabled(False)
         self.safety_check.setToolTip(
-            "只影响闭环（直控与一键松绳本来就不做张力检测）：\n"
-            "· 张力阈值非法（fmin≥fmax）→ 停环，不放行无保护的闭环\n"
-            "· 闭环位置模式每拍限幅（与力控共用 max_step_f）\n"
-            "取消勾选 = 以上两项关闭（风险自负，状态栏持续显示 ⚠ 并记入 safety 日志）")
-        self.safety_check.toggled.connect(self._on_safety_toggled)
+            "闭环使用绝对张力。达到张力上限时限制收绳，超过直停上限时发送 STOP。\n"
+            "缺失反馈的通道无法检测过载。直控点动、回零和手动松绳不受该闭环保护。")
         bar.addWidget(self.safety_check)
         self.clear_btn = QPushButton("清空")
         self.clear_btn.clicked.connect(self._clear_buffers)
@@ -2868,7 +3172,10 @@ class ScopeWindow(QMainWindow):
         self.norm_check.setToolTip("每条曲线按窗口内自身 min/max 归一化，解决量纲混画")
         bar2.addWidget(self.norm_check)
         self.abstime_check = QCheckBox("绝对时间")
+        self.abstime_check.setToolTip("按本机时间显示，悬停读数精确到毫秒。时间来自上位机收帧或控制计算。")
         self.abstime_check.toggled.connect(self._on_abstime_toggled)
+        self.norm_check.toggled.connect(self._plot_options_changed)
+        self.window_combo.currentTextChanged.connect(self._plot_options_changed)
         bar2.addWidget(self.abstime_check)
         bar2.addWidget(QLabel("预设"))
         self.preset_combo = QComboBox()
@@ -2950,6 +3257,14 @@ class ScopeWindow(QMainWindow):
         self.tree.itemChanged.connect(self._on_tree_changed)
         self.tree.itemDoubleClicked.connect(self._on_tree_double_click)
         tree_wrap.addWidget(self.tree, 1)
+        self.paused_text = QLabel("主图已暂停 · 移入曲线查读数")
+        self.paused_text.setObjectName("plotHint")
+        self.paused_text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self._pause_readout = _PausedReadout()
+        self._pause_cursor_s = None
+        for widget in (self.paused_text, self._pause_readout):
+            tree_wrap.addWidget(widget)
+            widget.hide()
         tree_host = QWidget()
         tree_host.setLayout(tree_wrap)
         splitter.addWidget(tree_host)
@@ -2970,11 +3285,6 @@ class ScopeWindow(QMainWindow):
         self._style_legend()
         self.plot.setLabel("bottom", "时间")
         self.plot.getPlotItem().showButtons()
-        # 暂停覆盖标记 / 空图提示：用子 QLabel 贴在图区正中（见 _TimedPlotWidget）
-        self.paused_text = QLabel("⏸ 已暂停（点『恢复曲线』继续）")
-        self.paused_text.setObjectName("plotHint")
-        self.plot.add_overlay(self.paused_text)
-        self.paused_text.setVisible(False)
         # 无曲线提示：勾选为空时给出可操作的指引
         self.empty_plot_text = QLabel(
             "曲线区为空：在左侧通道树勾选通道，或用工具栏「预设」一键加载")
@@ -2986,6 +3296,11 @@ class ScopeWindow(QMainWindow):
         self.hLine = pg.InfiniteLine(angle=0, movable=False, pen="#888")
         self.plot.addItem(self.vLine, ignoreBounds=True)
         self.plot.addItem(self.hLine, ignoreBounds=True)
+        # 十字线画在数据下方，扫过水平段时不把原曲线涂成灰色。
+        self.hLine.setZValue(-1)
+        self.vLine.setZValue(-1)
+        self.vLine.hide()
+        self.hLine.hide()
         # 悬停时高亮的"最近采样点"（每条可见曲线一个，颜色同曲线）
         self._hover_dots = pg.ScatterPlotItem(size=7, pen=pg.mkPen(None))
         self._hover_dots.setZValue(96)
@@ -2995,6 +3310,7 @@ class ScopeWindow(QMainWindow):
         self._hover_tip.setObjectName("plotTip")
         self._hover_tip.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         self._hover_tip.hide()
+        self.plot.getViewBox().sigRangeChanged.connect(self._on_plot_range_changed)
         self._h_markers = []            # 双击加的水平标记线
         self._series_color = {}         # 通道名 → 颜色（浮层/高亮点用）
         # 鼠标移动事件每秒可达上百次：限流到 30Hz，避免每个事件都全量扫曲线。
@@ -3162,7 +3478,7 @@ class ScopeWindow(QMainWindow):
         self.stop_btn.setToolTip(
             "抢占式下发 STOP：先清空待发运动指令、不等记账。\n"
             "固件收到后**关闭舵机力矩**（不是保持位置）——腕部会松开/下垂，\n"
-            "张力随之释放。要重新使能请先按「复位」。")
+            "须先支撑腕部并检查残余张力，确认后手动点「使能直控」。")
         self.stop_btn.setStyleSheet(
             f"color: white; background-color: {AT.T('bad')}; font-weight: bold; padding: 8px;")
         self.stop_btn.clicked.connect(self._on_stop)
@@ -3438,6 +3754,7 @@ class ScopeWindow(QMainWindow):
         # 控制线程每拍写、GUI 60Hz 读 —— 用来画「目标曲线」和更新大字标签。
         # 不用它的话，混控开正弦时屏幕上的目标线一动不动（2026-11-26 实报）。
         self._c1_cmd_tgt = None
+        self._pose_command = None
         # 2026-11-19：张紧已改为「逐缆绝对目标 f_d=t*·n̂ + 同一个张力环」，
         # 原来的 _tight_state（单标量 PI 的状态）不再使用，删掉。
         self._pos_pid_state = WristPidState()       # 位置环 PID 状态（两种结构共用）
@@ -3451,7 +3768,7 @@ class ScopeWindow(QMainWindow):
         # 阻抗 D 项（2026-11-25）：角度差分 + 一阶低通 → 角速度 [deg/s]。
         # 与张力环的 `Kd_f`（误差微分）同一设计口径：**D 作用在测量上**，
         # 目标角阶跃不产生微分kick。`_imp_omega`/`_imp_d_tau` 只供状态行显示。
-        self._imp_rate = RateFilter(tau_s=0.03)
+        self._imp_rate = RateFilter(tau_s=0.03, dt_max=POSE_MAX_S)
         self._imp_omega = (0.0, 0.0)
         self._imp_d_tau = (0.0, 0.0)
         self._auto_t0_pc = None             # 自动调参起点（perf_counter）
@@ -3477,10 +3794,10 @@ class ScopeWindow(QMainWindow):
         # 分轴闭环开关：取消勾选的轴其系数列整体置零（前馈+校正都不作用）
         self.cl_roll_check = QCheckBox("ROLL环")
         self.cl_roll_check.setChecked(True)
-        self.cl_roll_check.setToolTip("只闭环 ROLL：kr 系数列置零，Roll 方向不控、随耦合自由漂移")
+        self.cl_roll_check.setToolTip("取消后不主动控制 ROLL。阻抗与力矩模式保留共同预紧。")
         self.cl_pitch_check = QCheckBox("PITCH环")
         self.cl_pitch_check.setChecked(True)
-        self.cl_pitch_check.setToolTip("只闭环 PITCH：kp 系数列置零，Pitch 方向不控、随耦合自由漂移")
+        self.cl_pitch_check.setToolTip("取消后不主动控制 PITCH。阻抗与力矩模式保留共同预紧。")
         r1 = _row_grid()
         _add(r1, 0, "ROLL目标", self.cl_edits["roll_tgt"])
         _add(r1, 1, "PITCH目标", self.cl_edits["pitch_tgt"])
@@ -3489,7 +3806,10 @@ class ScopeWindow(QMainWindow):
         _axis_chk.addWidget(self.cl_roll_check)
         _axis_chk.addWidget(self.cl_pitch_check)
         _axis_chk.addStretch(1)
-        r1.addLayout(_axis_chk, 0, 4, 1, 3)
+        # 力矩模式隐藏角度目标框，但仍需能看到和更改参与轴。
+        cl.addLayout(_axis_chk)
+        for check in (self.cl_roll_check, self.cl_pitch_check):
+            check.toggled.connect(self._axis_selection_changed)
         tgt_box.addLayout(r1)
 
         # 行2：扫掠开关 + 轴 + 频率
@@ -3614,8 +3934,8 @@ class ScopeWindow(QMainWindow):
         self.cl_edits["deadband"] = self._cl_edit("死区°", text="0.3")
         self.cl_edits["limit"] = self._cl_edit(
             "目标角限幅°：位置模式只允许目标角落在 ±本值（实测角不受此限）。\n"
-            "· 几何工作域（2.0）是 roll ±60°、pitch −40~+60°；\n"
-            "  本值设到 60 才用满几何域，设 20~25 则是自己收窄。\n"
+            "· 位置目标仍受模型角度范围约束。\n"
+            "· 力封闭按实测姿态判断，保留关节行程、正张力和病态保护。\n"
             "· 力控四模式（张力/力矩/张紧/阻抗）**不读这个框**。",
             text="25")
         # 2026-11-23 方案 B：分轴每拍限幅（counts/拍）。0 = 不单独限，仍用「每拍限幅」兜底。
@@ -3644,14 +3964,10 @@ class ScopeWindow(QMainWindow):
         _step_v = QVBoxLayout(self._cl_step_row_w)
         _step_v.setContentsMargins(0, 0, 0, 0)
         self.cl_edits["max_step_f"] = self._cl_edit(
-            "每拍最大位置增量 [counts/拍]，位置模式与三个力控模式共用。\n"
-            "命令速率 = 本值 × 控制频率（本机 100 Hz → 20×100 = 2000 c/s）。\n"
-            "实际速度还受伺服跟踪与目标值（目标 − 实测）大小限制，不是本值直接决定；\n"
-            "速度天花板在舵机固件里（SERVO_TARGET_SPEED_DEFAULT=3400 c/s），上位机不设。\n"
-            "⚠ 本值是**位置领先量**，不是速度：舵机看到的误差恒等于它，速度 ≈ 13.35×本值\n"
-            "（20→267 c/s，120→1600 c/s，≈255 才打满 3400）。所以\n"
-            "· 想快 → **给大一点**（34 只有 454 c/s，是能力的 13%）\n"
-            "· 过冲大 → 先降 Kp；降本值会同时变慢\n"
+            "限制位置领先量（目标相对实测位置的偏差，单位 counts）。\n"
+            f"M27 历史粗估速度 ≈ {SERVO_LEAD_GAIN_S:g} × 领先量 counts/s，"
+            f"固件限速 {SERVO_MAX_COUNTS_PER_S:g} counts/s。\n"
+            "负载、时延和电机差异会影响实际速度。该估算仅作提示。\n"
             "━━ 逐缆填写（2026-11-24）：可填 1 个数（三缆共用）或 3 个数"
             "（逗号分隔，按 C1,C2,C3），例如 `34,34,20`。\n"
             "原因：某根缆的导管更涩/更松时，允许它单独走快一点。",
@@ -3665,8 +3981,6 @@ class ScopeWindow(QMainWindow):
         cl.addWidget(self._cl_step_row_w)
         # 2026-11-20 定案：不设「速度上限」框 —— 速度天花板在**舵机固件内部**
         # （SERVO_TARGET_SPEED_DEFAULT），上位机不发也不该假装能设。
-        # 这里只保留「每拍限幅」这一个旋钮；命令速率 = count/拍 × 频率 由启动自检
-        # `_check_cmd_authority` 在状态行提示（只提示，不改值）。
 
         self._cl_model_row_w = QWidget()        # 容器：力控模式下隐藏
         model_row = QHBoxLayout(self._cl_model_row_w)
@@ -3755,8 +4069,10 @@ class ScopeWindow(QMainWindow):
         self.cl_edits["k_roll"] = self._cl_edit(
             "ROLL 刚度 [N·m/rad]：偏离目标角就产生回中力矩。\n"
             "· K=0 → 退化成纯力矩控制（τ=τ_ff）\n"
-            "· 本机力矩能力 ~0.43(roll)/0.50~1.44(pitch) N·m ⟹ K ≲ 1.5 较安全\n"
-            "· 想要更硬请用「位置模式」（缆弹性刚度 4.3/20 N·m/rad）", text="0.5")
+            "· 本机力矩能力（V4, θ=0, f∈[0.5,30]）：roll +0.40/−0.36、"
+            "pitch +2.45/−0.53 N·m\n"
+            "  约束来自**最差方向**（roll）⟹ K ≲ 1.5 N·m/rad 较安全\n"
+            "· 想要更硬请用「位置模式」（缆弹性刚度远高于此）", text="0.5")
         self.cl_edits["k_pitch"] = self._cl_edit(
             "PITCH 刚度 [N·m/rad]（同上）", text="0.5")
         self.cl_edits["d_roll"] = self._cl_edit(
@@ -3802,7 +4118,7 @@ class ScopeWindow(QMainWindow):
             text="")
         _add_row(_imp_grid, 2, 0, "死区°", self.cl_edits["imp_deadband"])
         _imp_v.addLayout(_imp_grid)
-        _imp_hint = QLabel("K 单位 N·m/rad，D 单位 N·m/(rad/s)，τff 为 90° 重力力矩幅值；目标角用上方「ROLL目标 / PITCH目标」")
+        _imp_hint = QLabel("K 单位 N·m/rad，D 单位 N·m/(rad/s)，τff 为 90° 重力力矩幅值。目标角在上方设置。")
         _imp_hint.setObjectName("muted")
         _imp_hint.setWordWrap(True)
         _imp_v.addWidget(_imp_hint)
@@ -3822,9 +4138,8 @@ class ScopeWindow(QMainWindow):
             "整定依据：Kp ≈ (0.2~0.5)/S，S 由标定 k 与绳刚度 K 换算。"
             + _PER_CABLE_NOTE, text="15")
         self.cl_edits["ki_f"] = self._cl_edit(
-            "内环I增益 counts/(N·s)（三个力控模式共用）。积分**允许一直累积**"
-            "（不再按饱和闸门冻结），累积量由右边「积分上限」封顶，"
-            "所以 Ki 只决定攒多快：\n"
+            "内环 I 增益 counts/(N·s)。步长或行程饱和时仅允许反向退出饱和。"
+            "积分贡献受右侧上限约束。\n"
             "Ti=Kp/Ki 属常规区间；给小了反向回不来，给大了抖。"
             + _PER_CABLE_NOTE, text="20")
         # 2026-11-20 用户定案：积分**只留一个累积上限**，放界面可调。
@@ -3839,17 +4154,57 @@ class ScopeWindow(QMainWindow):
             "· ⚠ 这里填的是**输出**，不是累积状态；Ki 不再乘一次\n"
             "· 内部状态上限自动 = 本值 ÷ Ki（例：20÷20 = 1.0 N·s）\n"
             "· 填 0 = 关闭积分（纯 P）\n"
-            "积分允许一直累积（含饱和期），只有这个上限在封它。"
+            "饱和方向停止积分，反向误差可消除积分。"
             "（2026-11-24 前它只在「张力控制」模式显示，力矩模式看不到。）"
             + _PER_CABLE_NOTE,
             text="20")
         # ---- 力控公共参数（2026-11-27 重整；张力环 D 已删，故不再有 Kd 行）----
+        self.cl_edits["reverse_reset_n"] = self._cl_edit(
+            "换向清积分门槛 [N] —— 四个力控模式共用（张力/力矩/阻抗/张紧）。\n"
+            "误差上一拍明确在一侧（> +门槛）、这一拍明确翻到另一侧（< −门槛）时，\n"
+            "把该缆积分清零。\n"
+            "  · 0    = 关闭（默认，行为与旧版逐位一致）\n"
+            "  · 0.15 = 推荐值（3 倍死区，远高于张力噪声 ~0.02 N）\n"
+            "为什么有用：动态跟踪时积分只增加相位滞后；过冲那一刻正是误差\n"
+            "从 + 翻到 − 的时刻，清零恰好掐掉积分在错误方向的持续推力。\n"
+            "实测：阶跃过冲 17.0% → 13.6%；正弦 0.3 Hz 幅值比 1.104 → 1.033。",
+            text="0")
+        self.cl_edits["ff_gain"] = self._cl_edit(
+            "目标速度前馈 [counts/N]，0 = 关闭（默认）。\n"
+            "每拍前馈 = 本值 × Δf*，Δf* = 目标张力这一拍的变化量。\n"
+            "标称值：C1 ≈ 19.8、C2/C3 ≈ 21.6（= |k|/1000 ÷ 5.5 N/mm）。\n"
+            "· 填标称值 = 按模型全额补偿「目标速度」，只消除滞后、不影响稳定性\n"
+            "· 填更大 = 提前量更多，跟随更快但目标突变时会冲过头\n"
+            "· 前馈是开环项，不进闭环极点 → 不会引起振荡\n"
+            "用途：正弦 / 目标连续变化时减小幅值衰减与相位滞后；\n"
+            "对「保持」工况无影响（Δf*=0）。",
+            text="0")
+        # ---- 放绳方向专用增益（2026-12-10 用户要求）----
+        # 收绳（张力偏低，要收）与放绳（张力偏高，要松）用两套 PI：
+        # 收绳要克服摩擦，放绳靠张力自己松，特性完全不同。
+        self.cl_edits["kp_neg"] = self._cl_edit(
+            "放绳方向的 Kp（误差 < 0，即张力偏高、需要放绳时用）。\n"
+            "· 留空 = 与上面的 Kp_f 相同（默认，行为不变）\n"
+            "· 可逐缆：填 \"10\" 或 \"10,8,8\"\n"
+            "物理：放绳靠绳张力自己松，通常比收绳更容易，\n"
+            "所以放绳侧增益可以给小一点，避免松过头。",
+            text="")
+        self.cl_edits["ki_neg"] = self._cl_edit(
+            "放绳方向的 Ki（误差 < 0 时用）。\n"
+            "· 留空 = 与上面的 Ki_f 相同（默认）\n"
+            "· 放绳侧积分容易在松绳段累积，通常给得比收绳侧小。",
+            text="")
         # 布局：① 增益／限幅   ② 张力目标／符号   ③ 正弦 + 自动调参
+        # 一行最多 3 个框：收益增益一行、放绳增益单独一行（2026-12-10）
         l1 = _row_grid()
         _add(l1, 0, "Kp_f", self.cl_edits["kp_f"])
         _add(l1, 1, "Ki_f", self.cl_edits["ki_f"])
         _add(l1, 2, "积分上限", self.cl_edits["i_term_lim"])
         _loop_v.addLayout(l1)
+        l1b = _row_grid()
+        _add(l1b, 0, "Kp放绳", self.cl_edits["kp_neg"])
+        _add(l1b, 1, "Ki放绳", self.cl_edits["ki_neg"])
+        _loop_v.addLayout(l1b)
         self._cl_loop_row_w.setVisible(False)
         cl.addWidget(self._cl_loop_row_w)
 
@@ -3905,11 +4260,12 @@ class ScopeWindow(QMainWindow):
 
         self.cl_tension_sine_check.toggled.connect(self._on_tension_sine_toggled)
         _ten_v.addLayout(t2)          # 三个数值先占满 ①②③ 列
-        t2 = QHBoxLayout()            # 然后复选框单独一行，靠右排
-        t2.setContentsMargins(0, 0, 0, 0)
-        t2.setSpacing(10)
-        t2.addStretch(1)
-        t2.addWidget(self.cl_tension_sine_check)
+        # 同一行：正弦跟随（左）+ 换向清零N（右），用同一张网格对齐，
+        # 与上面的「幅度/频率/相位」列宽一致（2026-12-10 用户要求）。
+        t2 = _row_grid()
+        t2.addWidget(self.cl_tension_sine_check, 0, 0)
+        _add(t2, 1, "换向清零N", self.cl_edits["reverse_reset_n"])
+        _add(t2, 2, "速度前馈", self.cl_edits["ff_gain"])
         # 2026-11-24：**自动调参**——一次起环跑完全部工况（阶跃 + 5 个正弦频率），
         # 数据自动落盘成 run_data/sine/*.csv，事后离线算 PID 指标。
         self.cl_auto_tune_check = QCheckBox("自动调参")
@@ -4000,7 +4356,7 @@ class ScopeWindow(QMainWindow):
         return_grid.addWidget(self.cl_return_cable_combo, 0, 1)
         _add_hybrid_fields(return_grid, (
             ("c1_pos_target", "C1 目标 N", "5", "复位绳张力目标，单位 N。"),
-            ("c1_pos_max_n", "C1 上限 N", "25", "复位绳实测张力达到上限时停环。"),
+            ("c1_pos_max_n", "直停上限 N", "25", "混合模式三缆共用，取本值与主窗通用直停值中较小者。超过即 STOP 断力矩。"),
             ("c1_pos_kp", "C1 Kp", "5", "复位绳张力比例增益，单位 counts/N。"),
             ("c1_pos_ki", "C1 Ki", "0", "复位绳张力积分增益，单位 counts/(N·s)。"),
             ("c1_pos_kd", "C1 Kd", "0", "复位绳张力反馈微分增益，单位 counts·s/N。"),
@@ -4009,6 +4365,7 @@ class ScopeWindow(QMainWindow):
             ("c1_pos_travel", "C1 行程 ±c", "3000", "复位绳相对启动实测位置的行程，单位 counts。"),
             ("c1_pos_i_limit", "C1 积分上限", "5", "复位绳积分项最大贡献，单位 counts。"),
             ("c1_pos_min_n", "C1 下限 N", "0.2", "用于校验复位绳张力目标。"),
+            ("c1_pos_work_n", "张力上限 N", "", "三缆工作上限，留空按有效直停值自动预留超调余量。"),
         ), offset=1)
         # 2026-11-30：静力解算开关。用 R 解出另外两绳的张力并把复位绳目标钳进
         # 可行区间（两根绳都落在 [下限, 上限]），避免「C1 加 1 N → 另一根被逼出十几 N」。
@@ -4019,7 +4376,9 @@ class ScopeWindow(QMainWindow):
             "「两根绳都落在 [下限, 上限]」的可行区间（复用上方 N 上下限）。\n"
             "关掉则行为与旧版一致（只显示解算，不参与控制）。")
         self.cl_solve_check.toggled.connect(self._save_layout)
-        return_grid.addWidget(self.cl_solve_check, 3, 4, 1, 2)
+        return_grid.addWidget(self.cl_solve_check, 4, 4, 1, 2)
+        self._hybrid_limit_note = QLabel()
+        return_grid.addWidget(self._hybrid_limit_note, 4, 0, 1, 4)
         defaults = self._hybrid_tension_fields()
         self._hybrid_tension_profiles = [dict(defaults) for _ in MOTOR_FOR_CABLE]
 
@@ -4135,33 +4494,67 @@ class ScopeWindow(QMainWindow):
         self.cl_edits["trim_sign"].setReadOnly(True)
         self.cl_edits["max_trim"] = self._cl_edit(
             "位置微调限幅 counts", text="3000")
+        # 2026-12-13：**绳长前馈**。位姿一变，绳长需求是几何已知量
+        # （10° pitch ≈ C2/C3 各 930 counts），不该等张力误差出现才动。
+        self.cl_edits["ff_len"] = self._cl_edit(
+            "实测绳长前馈系数 0~1。仅根据实测姿态变化补偿绳长。\n"
+            "每拍前馈 = 本值 × k_i × [L_i(θ_now) − L_i(θ_ref)]\n"
+            "θ_ref 为上次已发送指令对应的位姿。姿态不变时补偿归零。\n"
+            "0 关闭（默认），1 按模型补偿全部变化。仅用于力矩和阻抗模式。\n"
+            "增量模式只受行程限制。勾选协调前馈后，改用响应模型，合成量受速度、步长及行程限制。",
+            text="0")
         _fc = _row_grid()
         _add(_fc, 0, "trim方向", self.cl_edits["trim_sign"])
         _add(_fc, 1, "trim限幅", self.cl_edits["max_trim"])
+        _add(_fc, 2, "绳长前馈", self.cl_edits["ff_len"])
         _fc_v.addLayout(_fc)
         self._cl_force_common_row_w.setVisible(False)
         cl.addWidget(self._cl_force_common_row_w)
 
-        # 边界行（三力控模式共用）：逐缆 f 界 + 张紧 t 界 + 双向力矩 τ 界。
-        # 留空=0=不启用（t_min/t_max/τr/τp）；fmax 为力控 f_max 唯一来源
-        # （观测台守卫框独立服务位置模式观测，互不干扰）。
-        # 2026-11-26：**fmin/fmax 单独一行，位置模式也显示**。
-        # 原因：位置模式每拍都跑 `_tension_guard`（张力过载 → 停环），阈值就是
-        # 这两个框；它们原来在「边界」行里、位置模式下整行隐藏 → 过载阈值改不了。
+        self._lead_row = QWidget()
+        lead_layout = QVBoxLayout(self._lead_row)
+        lead_layout.setContentsMargins(0, 0, 0, 0)
+        self.cl_lead_check = QCheckBox("三绳协调前馈（实验，位置指令，替代增量算法）")
+        self.cl_lead_check.setToolTip(
+            "仅力矩与阻抗。尚未通过全工况验证。绳长前馈系数为 0 时完全关闭。需标定响应增益和带载速度，"
+            "三路共用。PI 优先，余量不足时同比缩小三路几何前馈。")
+        lead_layout.addWidget(self.cl_lead_check)
+        self._lead_fields = QWidget()
+        lead_grid = _row_grid()
+        self._lead_fields.setLayout(lead_grid)
+        for idx, (key, label, tip, default) in enumerate((
+            ("ff_response", "响应 1/s", "位置领先量到速度的一阶增益，需实测。", ""),
+            ("ff_speed", "速度 c/s", "三路带载可用速度的保守值，不能超过固件上限。", ""),
+            ("ff_reserve", "PI 预留 %", "留给 PI 的位置领先量百分比 [0,100)。", "20"),
+        )):
+            self.cl_edits[key] = self._cl_edit(tip, text=default)
+            _add(lead_grid, idx, label, self.cl_edits[key])
+        lead_layout.addWidget(self._lead_fields)
+        self._lead_fields.hide()
+        self.cl_lead_check.toggled.connect(self._lead_fields.setVisible)
+        self._lock_lead_settings(False)
+        cl.addWidget(self._lead_row)
+
+        # fmax_f 沿用旧布局的保护值；工作上限独立设置。
         self._cl_flim_row_w = QWidget()
         _fl_v = QHBoxLayout(self._cl_flim_row_w)
         _fl_v.setContentsMargins(0, 0, 0, 0)
         self._fl_v = _fl_v
         self.cl_edits["f_min"] = self._cl_edit(
             "逐缆张力下限 N（TDA 分配下界；松绳告警仍由观测台守卫负责）", text="0.5")
+        self.cl_edits["f_work"] = self._cl_edit(
+            "各缆的目标上限。留空自动预留 min(1 N, 直停值的 10%)。达到时禁止该缆继续收绳。", text="")
         self.cl_edits["fmax_f"] = self._cl_edit(
-            "逐缆张力上限 N（**位置模式也用它做过载停环阈值**；唯一来源，"
-            "观测台守卫框只管观测）", text="30")
+            "任一缆实测张力超过此值即请求 STOP 断力矩，腕部可能下垂。保护后须手动重新使能。", text="30")
         _fl = _row_grid()
-        _add(_fl, 0, "fmin", self.cl_edits["f_min"])
-        _add(_fl, 1, "fmax", self.cl_edits["fmax_f"])
-        # 2026-11-27：这一行不再放长提示 —— 提示挤在网格里会**压住 fmax 框**
-        # （截图里 fmax 的数字被盖住）。信息改由两个输入框的 tooltip 承载。
+        _add(_fl, 0, "张力下限 N", self.cl_edits["f_min"])
+        _add(_fl, 1, "张力上限 N", self.cl_edits["f_work"])
+        _add(_fl, 2, "直停上限 N", self.cl_edits["fmax_f"])
+        self._limit_edits = [self.cl_edits[k] for k in ("f_min", "f_work", "fmax_f")]
+        self._limit_edits += [self._c1_position_edits[k] for k in
+                              ("c1_pos_min_n", "c1_pos_work_n", "c1_pos_max_n")]
+        for edit in self._limit_edits:
+            edit.textChanged.connect(self._publish_limits)
         _fl_v.addLayout(_fl)
         self._cl_flim_row_w.setVisible(False)
         cl.addWidget(self._cl_flim_row_w)
@@ -4183,12 +4576,6 @@ class ScopeWindow(QMainWindow):
             "所以这里**只在你确实要单向硬限幅时才填**。", text="")
         self.cl_edits["tau_p_max"] = self._cl_edit(
             "τ PITCH 目标钳制 ±N·m（同上；**留空=不启用**）", text="")
-        self.cl_edits["roll_tau_sign"] = self._cl_edit(
-            "**力矩链的 roll 方向开关**：填 1（默认，按模型）或 −1（整条链翻一次）。\n"
-            "作用范围：下发的 τ_roll 与显示的实测 τ_roll **同时**翻转，两者永远同号。\n"
-            "什么时候要翻：力控里给正 roll 力矩、腕却往反方向走 → 填 −1。\n"
-            "⚠ 只翻力矩，不动角度链路（角度符号由 MODEL_AXIS_SIGN 固定）。",
-            text="1")
         b1 = _row_grid()
         _add(b1, 0, "tmin", self.cl_edits["t_min"])
         _add(b1, 1, "tmax", self.cl_edits["t_max"])
@@ -4196,7 +4583,6 @@ class ScopeWindow(QMainWindow):
         b2 = _row_grid()
         _add(b2, 0, "τr上限", self.cl_edits["tau_r_max"])
         _add(b2, 1, "τp上限", self.cl_edits["tau_p_max"])
-        _add(b2, 2, "τ方向", self.cl_edits["roll_tau_sign"])
         _bd_v.addLayout(b2)
         self._cl_bound_row_w.setVisible(False)
         cl.addWidget(self._cl_bound_row_w)
@@ -4211,6 +4597,10 @@ class ScopeWindow(QMainWindow):
         cl.addWidget(self.cl_record_check)
 
         self.cl_btn = QPushButton("▶ 启动闭环")
+        self.cl_btn.setToolTip(
+            "仅闭环成功启动后持续记录，停环自动保存到 run_data/experiments/。\n"
+            "包含控制、舵机、磁编、张力、参数和事件，无需勾选记录标定数据。"
+            if EXPERIMENT_LOG_ON else "本次进程已通过 MMHAND_EXPERIMENT_LOG=0 关闭实验自动记录。")
         self.cl_btn.setStyleSheet("font-weight: bold; padding: 8px;")
         self.cl_btn.clicked.connect(self._toggle_closed_loop)
         _run_row = QHBoxLayout()
@@ -4225,6 +4615,10 @@ class ScopeWindow(QMainWindow):
         self.cl_status.setObjectName("muted")
         self.cl_status.setWordWrap(True)
         cl.addWidget(self.cl_status)
+        self.cl_tension_warning = QLabel("⚠ 位置模式缺少完整张力反馈，无法保证三缆过载保护")
+        self.cl_tension_warning.setStyleSheet("color: #f59e0b; font-weight: bold;")
+        self.cl_tension_warning.hide()
+        cl.addWidget(self.cl_tension_warning)
         # 2026-11-26：构建完立刻按当前模式刷一次可见性。
         # 否则「布局里没有 cl_mode」（首次启动/存档损坏）时，各行的初始可见状态
         # 就停在构造时的默认值 —— 表现是"某个框该显示却不显示"（fmin 就踩过）。
@@ -4267,20 +4661,26 @@ class ScopeWindow(QMainWindow):
         2026-11-20：控制线程独立后，**工作线程不再碰控件** —— 它读 GUI 侧
         每 50 ms 生成的文本快照 `_cl_snap`；GUI 线程仍直接读控件（测试同路径）。
         """
-        snap = getattr(self, "_cl_snap", None)
-        text = None
-        if snap is not None and not self._in_gui_thread():
-            text = snap.get(key)
-        if text is None:
-            try:
-                text = self.cl_edits[key].text()
-            except (KeyError, AttributeError):
-                return default
+        text = self._cl_text(key)
         try:
             v = float(text.strip().replace("−", "-"))
         except (ValueError, AttributeError):
             return default
-        return max(lo, min(hi, v))
+        return max(lo, min(hi, v)) if math.isfinite(v) else math.nan
+
+    def _cl_fval3_opt(self, key: str, lo: float, hi: float):
+        """读逐缆参数；**留空返回 None**（表示"沿用另一套"）。
+
+        与 `_cl_fval3` 的区别：那个留空会回默认值，这里留空必须能表达
+        "不单独设置"，所以返回 None。格式错误仍抛 ValueError。
+        """
+        text = self._cl_text(key)
+        if text is None or not str(text).strip():
+            return None
+        vals = parse_per_cable(str(text).strip(), None, lo, hi, name=key)
+        if vals is None:
+            raise ValueError(f"{key} 格式非法")
+        return [float(v) for v in vals]
 
     def _cl_fval3(self, key: str, default, lo: float, hi: float):
         """读闭环参数框 → **逐缆 3 值**列表（2026-11-24）。
@@ -4295,15 +4695,7 @@ class ScopeWindow(QMainWindow):
 
         与 `_cl_fval` 同一条"工作线程读快照、GUI 线程读控件"的通道。
         """
-        snap = getattr(self, "_cl_snap", None)
-        text = None
-        if snap is not None and not self._in_gui_thread():
-            text = snap.get(key)
-        if text is None:
-            try:
-                text = self.cl_edits[key].text()
-            except (KeyError, AttributeError):
-                text = None
+        text = self._cl_text(key)
         return parse_per_cable(text, default, lo, hi, name=key)
 
     def _step(self) -> int:
@@ -4316,6 +4708,9 @@ class ScopeWindow(QMainWindow):
             b.setStyleSheet("font-weight: bold;" if b.text() == cur else "")
 
     def _ctrl_status(self, text: str, log: bool = True) -> None:
+        if not self._in_gui_thread():
+            self._ui_call(self._ctrl_status, text, log)
+            return
         self.ctrl_status.setText(text)
         if log:
             stamp = time.strftime("%H:%M:%S")
@@ -4342,6 +4737,8 @@ class ScopeWindow(QMainWindow):
         dlg.push(gate, reason, recheck)
 
     def _send_bytes(self, data: bytes) -> bool:
+        if self._lease_blocked:
+            return False
         if self.rx_thread is None:
             self._ctrl_status("未连接")
             return False
@@ -4438,6 +4835,10 @@ class ScopeWindow(QMainWindow):
         self._ramp_timer = QTimer(self)
         self._ramp_timer.setTimerType(Qt.PreciseTimer)
         self._ramp_timer.timeout.connect(self._on_ramp_tick)
+        # 可选旧格式对照表与闭环同起同停。实验目录中的原始反馈不依赖此定时器。
+        self._direct_log_timer = QTimer(self)
+        self._direct_log_timer.setTimerType(Qt.PreciseTimer)
+        self._direct_log_timer.timeout.connect(self._record_direct_row)
         # 使能准入确认轮询。
         self._admit_timer = QTimer(self)
         self._admit_timer.timeout.connect(self._on_admit_poll)
@@ -4465,6 +4866,13 @@ class ScopeWindow(QMainWindow):
         self._cl_snapshot_timer.start(50)
 
     def _send_heartbeat(self) -> None:
+        if self._lease_blocked:
+            return
+        if self.cl_enabled and self._cl_stop_request is not None:
+            return
+        if self.cl_enabled and time.monotonic() - self._last_tick_at > P4_MAX_S:
+            self._stop_closed_loop("控制线程超时")
+            return
         if self.connected and self.rx_thread is not None:
             self.rx_thread.send(build_host_heartbeat_cmd())
 
@@ -4478,6 +4886,9 @@ class ScopeWindow(QMainWindow):
     def _connect(self) -> None:
         port = self.port_combo.currentText().strip()
         self.rx_queue = queue.Queue()
+        self._link_rates = {}
+        self._plot_changes = 0
+        self._plot_change_s = None
         self.rx_thread = SerialRxThread(port, self.rx_queue)
         self.rx_thread.start()
         self._connect_port = port
@@ -4511,8 +4922,12 @@ class ScopeWindow(QMainWindow):
         self._overload_motors.clear()
         self._status_rx_at = 0.0
         self.last_servo_abs_all = None
+        for j in (16, 17):
+            self._axis_filter[j].reset()
+            self._enc_filt_raw[j] = None
         self._set_arm_light()
-        self.t0 = None
+        self.t0 = self._session_wall_t0 = None
+        self._reset_plot_snapshot()
         # 新会话从空白开始：清曲线缓冲与频率统计，避免跨会话残留。
         for ch in self.channels.values():
             ch.buf.clear()
@@ -4528,7 +4943,9 @@ class ScopeWindow(QMainWindow):
         mask_cmd = (bytes([PROTOCOL_HEADER, 1 + 1 + 4, CMD_UPLINK_MASK]) +
                     struct.pack(">I", SCOPE_UPLINK_MASK) + bytes([0xFF]))
         if self.rx_thread is not None:
-            self.rx_thread.send(mask_cmd)
+            self.rx_thread.block_normal = self._lease_blocked
+            if not self._lease_blocked:
+                self.rx_thread.send(mask_cmd)
 
     def _disconnect(self) -> None:
         was_armed = self.armed or self._admit_timer.isActive() or self._enable_delay.isActive()
@@ -4547,6 +4964,10 @@ class ScopeWindow(QMainWindow):
         self.connected = False
         self.status_info.clear()
         self._overload_motors.clear()
+        self.rx_queue = queue.Queue()  # 旧会话延迟到达的绘图事件不得进入下次会话
+        self._link_rates = {}
+        self.rate_label.clear()
+        self.rate_label.setToolTip("")
         self._set_arm_light()
         self.connect_btn.setText("连接")
         self.connect_btn.setEnabled(True)
@@ -4562,66 +4983,99 @@ class ScopeWindow(QMainWindow):
                 break
             had_data = True
             kind = item[0]
+            if kind == "safety_tx":
+                _, written, action = item
+                safety_log(action + "_WRITTEN", written_s=written)
+                if action == "STOP" and self.estop_latched and written >= self._estop_at:
+                    self._ctrl_status("⛔ STOP 已写出，尚未确认设备断力矩")
+                continue
+            if kind == "motion_expired":
+                self._block_lease()
+                self._stop_closed_loop(item[1], hold=False)
+                continue
             if kind == "error":
                 self.status_label.setText(f"串口错误: {item[1]}")
+                if self.cl_enabled or self.armed:
+                    self._block_lease()
                 self._disconnect()
+                if self.estop_latched:
+                    self._ctrl_status(f"⛔ STOP 执行状态未知，{item[1]}")
                 return
             t, payload = item[1], item[2]
-            if self.t0 is None:
-                self.t0 = t
-                global SCOPE_WINDOW_T0
-                SCOPE_WINDOW_T0 = time.time()
-            rel = t - self.t0
+            rel = self._session_rel(t)
             self._latest_t = rel
             if kind in self.rate_counters:
                 self.rate_counters[kind].append(rel)
             if kind == "enc_raw":
-                for j, v in enumerate(payload):
-                    self.channels[f"enc_raw_{j}"].buf.append(rel, v)
-                    if j in (16, 17):
-                        self._encoder_filter_update(j, v)
+                invalid = any(not 0 <= payload[j] < 16384 for j in (16, 17))
+                with self._feedback_lock:
+                    for j, v in enumerate(payload):
+                        self.channels[f"enc_raw_{j}"].buf.append(rel, v)
+                        if j in (16, 17):
+                            if len(item) == 4:
+                                # 实机滤波在接收线程逐帧完成，界面只复制显示值。
+                                self._enc_filt_raw[j] = item[3][j - 16]
+                            else:
+                                self._encoder_filter_update(j, v)
+                if invalid and self.cl_enabled:
+                    self._stop_closed_loop("腕部磁编断线")
             elif kind == "servo_abs":
-                for i, m in enumerate(SERVO_TARGETS):
-                    self.channels[f"m{m}_abs"].buf.append(rel, payload[i])
+                # 与 servo_abs_all 同一帧，仅由完整帧原子更新 ABS 通道。
+                pass
             elif kind == "servo_raw":
                 for i, m in enumerate(SERVO_TARGETS):
                     self.channels[f"m{m}_raw"].buf.append(rel, payload[i])
             elif kind == "servo_telem":
-                for field in ("speed", "load", "current", "volt", "temp"):
-                    for i, m in enumerate(SERVO_TARGETS):
-                        self.channels[f"m{m}_{field}"].buf.append(rel, payload[field][i])
+                with self._feedback_lock:
+                    for field in ("speed", "load", "current", "volt", "temp"):
+                        for i, m in enumerate(SERVO_TARGETS):
+                            self.channels[f"m{m}_{field}"].buf.append(rel, payload[field][i])
             elif kind == "status":
                 previous = self._p4_overload_reason()
-                self.status_info = payload
-                self._status_rx_at = t
+                with self._feedback_lock:
+                    self.status_info = payload
+                    self._status_rx_at = t
                 self._handle_p4_status(previous)
             elif kind == "overload":
                 previous = self._p4_overload_reason()
                 self._overload_motors = payload
                 self._handle_p4_status(previous)
             elif kind == "ack":
-                # ACK 节流（2026-11-02 张力模式卡死根修）：力控高频命令每条招回
-                # 一帧 ACK，逐条刷状态+写日志会把 GUI 线程刷死（日志一过上限，
-                # 每条 ACK 触发整篇文档重写 ×600/s）。改为：OK 不进日志、1s 最多
-                # 提示 1 条；拒绝（status≠0）立即提示但同样 1s 限 1 条。
-                cmd, status, _state = payload
-                if rel - getattr(self, "_ack_last_rel", -1.0) < 1.0:
-                    continue
-                self._ack_last_rel = rel
-                if status == 0:
-                    self._ctrl_status(f"ACK 0x{cmd:02X}: OK（高频节流显示）", log=False)
+                # P4 HostAckPublisher 顺序为命令、设备状态、执行结果。仅合并普通成功提示。
+                cmd, _state, status = payload
+                if cmd == CMD_STOP:
+                    safety_log("STOP_ACK", status=status, state=_state, rx_s=t)
+                    written = getattr(self.rx_thread, "stop_written_at", 0.)
+                    if self.estop_latched and t >= written >= self._estop_at:
+                        result = {0: "返回成功", PROTO_ACK_STATUS_QUEUED: "已在设备排队"}.get(
+                            status, f"被拒绝（状态 {status}）")
+                        self._stop_ack = (written, result)
+                        self._ctrl_status(f"⛔ STOP {result}，实际断力矩未确认")
+                        continue
+                if status in (0, PROTO_ACK_STATUS_QUEUED):
+                    if self.estop_latched or rel - getattr(self, "_ack_last_rel", -1.0) < 1.0:
+                        continue
+                    self._ack_last_rel = rel
+                    result = "OK" if status == 0 else "已入队"
+                    self._ctrl_status(f"ACK 0x{cmd:02X}: {result}（高频节流显示）", log=False)
                 else:
-                    status_txt = {1: "状态拒绝", 2: "已入队", 3: "缺Manual",
-                                  4: "数据非法", 6: "Manual CRC不符",
-                                  7: "缺标定"}.get(status, str(status))
+                    status_txt = {1: "状态拒绝", 3: "缺Manual", 4: "数据非法",
+                                  6: "Manual CRC不符", 7: "缺标定"}.get(status, str(status))
                     self._ctrl_status(f"⚠ ACK 0x{cmd:02X}: {status_txt}")
+                    self._safety("ACK_REJECT", cmd=cmd, status=status, state=_state)
             elif kind == "route":
                 self.route_info = payload
             elif kind == "servo_range":
                 # 2026-11-20：30 路会话逻辑行程（响应 CMD_STATE_SYNC_REQUEST bit2）
                 self.servo_range = payload
             elif kind == "servo_abs_all":
-                self.last_servo_abs_all = payload
+                live = getattr(self.rx_thread, "feedback", None)
+                if live is not None:
+                    live.gui_received(t)
+                with self._feedback_lock:
+                    self.last_servo_abs_all = payload
+                    for m in SERVO_TARGETS:
+                        self.channels[f"m{m}_abs"].buf.append(rel, payload[m])
         # 数据已进缓冲：只置脏标记，由 plot_timer 按 PLOT_HZ 取最新数据重绘。
         if had_data:
             self._plot_dirty = True
@@ -4637,11 +5091,15 @@ class ScopeWindow(QMainWindow):
         if ch is None:
             return
         checked = item.checkState(0) == Qt.Checked
+        if self.connected and checked != (ch.curve is not None):
+            # 同一次操作的变化合并进 LINK_RATE，不在每次勾选时写磁盘。
+            if self._plot_changes == 0 and self.t0 is not None:
+                self._plot_change_s = round(time.perf_counter() - self.t0, 6)
+            self._plot_changes += 1
         if checked and ch.curve is None:
             ch.curve = self.plot.plot(
-                # 1.2px：150% 缩放下 1px 线会有一半像素被插值糊掉，1.2 更清楚；
-                # antialias 走全局 pg 配置（见文件头 setConfigOptions）。
-                pen=pg.mkPen(ch.color, width=1.2),
+                # 非抗锯齿用 Qt 的单像素快速路径，开启抗锯齿时保留原线宽。
+                pen=pg.mkPen(ch.color, width=1.2 if pg.getConfigOption("antialias") else 1),
                 name=ch.name,
                 # 点数由 _update_plot 自己保峰抽稀控制（见 peak_decimate）；
                 # 再让 pyqtgraph 自动降采样只会多一遍 O(n) 处理，白花时间。
@@ -4651,10 +5109,10 @@ class ScopeWindow(QMainWindow):
         elif not checked and ch.curve is not None:
             self.plot.removeItem(ch.curve)
             ch.curve = None
-        # 勾/取消通道后立刻重算 Y 范围（否则要等下一个 0.25s 节流窗口，
-        # 刚勾上的第二条曲线会短暂落在量程外）
+        # 同一组勾选、预设切换和恢复布局可连发几十次 itemChanged。
+        # 只更新曲线对象，数据与量程交给下一拍 plot_timer 合并刷新。
         self._y_follow_at = 0.0
-        self._update_plot()
+        self._plot_options_changed()
 
     def _on_tree_double_click(self, item, col) -> None:
         """双击通道项弹出取色器；已有曲线立即换色并刷新图例。"""
@@ -4671,7 +5129,7 @@ class ScopeWindow(QMainWindow):
             ch.curve = None
             if ch.tree_item.checkState(0) == Qt.Checked:
                 ch.curve = self.plot.plot(
-                    pen=pg.mkPen(ch.color, width=1),
+                    pen=pg.mkPen(ch.color, width=1.2 if pg.getConfigOption("antialias") else 1),
                     name=ch.name,
                     downsample=1,
                     autoDownsample=False,
@@ -4719,12 +5177,17 @@ class ScopeWindow(QMainWindow):
                 continue
             plot.removeItem(ch.curve)
             ch.curve = plot.plot(
-                pen=pg.mkPen(ch.color, width=1.2),
+                pen=pg.mkPen(ch.color, width=1.2 if pg.getConfigOption("antialias") else 1),
                 name=ch.name, downsample=1, autoDownsample=False)
         self._update_plot()
         if hasattr(self, "_ctrl_status"):
             self._ctrl_status(f"曲线抗锯齿：{'开（更顺滑，paint +70%）' if on else '关（省 CPU）'}",
                               log=False)
+
+    def _plot_options_changed(self, *_):
+        self._plot_dirty = True
+        if self.plot_frozen:
+            self._paused_dirty = True
 
     def _plot_tick(self) -> None:
         """绘图节拍：只在有新数据且未暂停时重绘，空闲时零绘制。
@@ -4732,13 +5195,23 @@ class ScopeWindow(QMainWindow):
         🔒运行优先（可选，默认关）：闭环运行期间隔拍画（60→30FPS），把 GUI
         线程让给控制环。注意这里是"降帧"，所以默认不勾——靠 _adapt_density
         调点数就能同时守住 60FPS 和控制环，不必牺牲帧率。"""
-        if self.plot_frozen or not getattr(self, "_plot_dirty", False):
+        if self.isMinimized():
             return
+        if self.plot_frozen:
+            if self._paused_dirty:   # 只响应用户改显示设置，不响应后台进数
+                self._update_plot()
+            return
+        if not getattr(self, "_plot_dirty", False):
+            if not getattr(self, "_tension_plot_dirty", False):
+                return
+            if not any(self.channels[key].buf.revision != stamp[0]
+                       for key, stamp in self._curve_cache.items()):
+                return
         if self._run_prio():
             self._plot_gate = getattr(self, "_plot_gate", 0) + 1
             if self._plot_gate % 2:
                 return
-        self._plot_dirty = False
+        self._plot_dirty = self._tension_plot_dirty = False
         self._update_plot()
         self._adapt_density()
 
@@ -4772,63 +5245,141 @@ class ScopeWindow(QMainWindow):
             cur = min(3.0, cur * 1.05)       # 富余：慢慢加回去
         self._pts_per_px = cur
 
+    @staticmethod
+    def _plot_samples(ch, tail):
+        """仅整理绘图副本。乱序帧按时间稳定排序，同刻多个点保留接收顺序。"""
+        t, v = ch.buf.series(tail)
+        if t.size and (not np.isfinite(t).all() or np.any(t[1:] < t[:-1])):
+            idx = np.flatnonzero(np.isfinite(t))
+            idx = idx[np.argsort(t[idx], kind="stable")]
+            t, v = t[idx], v[idx]
+        return t, v
+
+    def _freeze_plot_data(self):
+        """锁住屏幕上最后一帧的原始数据，补入可供换窗口、换通道查看的历史。"""
+        frozen = {}
+        for key, ch in self.channels.items():
+            shown = self._hover_series.get(ch.name)
+            if not ch.buf.count and shown is None:
+                continue
+            t, v = self._plot_samples(ch, BUFFER_SECONDS)
+            if shown is not None:
+                # 已画出的区间只用该帧的副本，避免点暂停前后到达的新数据改变峰值。
+                old_t, _, old_v = shown
+                if not old_t.size:
+                    continue
+                cut = t.searchsorted(old_t[0])
+                t = np.concatenate((t[:cut], old_t)) if cut else old_t
+                v = np.concatenate((v[:cut], old_v)) if cut else old_v
+            elif self._plot_end is not None:
+                cut = t.searchsorted(self._plot_end, side="right")
+                t, v = t[:cut], v[:cut]
+            if t.size:
+                frozen[key] = t, v
+        self._paused_data = frozen
+
+    def _reset_plot_snapshot(self):
+        self._paused_data.clear()
+        self._curve_cache.clear()
+        self._hover_series.clear()
+        self._plot_end = None
+        self._paused_dirty = False
+        self._hide_hover()
+
     def _update_plot(self) -> None:
         self._plot_frames = getattr(self, "_plot_frames", 0) + 1
         tail = float(self.window_combo.currentText().rstrip("s"))
+        frozen = self.plot_frozen
+        window_changed = tail != getattr(self, "_plot_tail", None)
+        self._plot_tail = tail
+        self._paused_dirty = False
+        if frozen:
+            self._hide_hover()
+        else:
+            self._plot_end = self._latest_t
+        if self.time_axis.origin != self._session_wall_t0:
+            self.time_axis.origin = self._session_wall_t0
+            self.time_axis.picture = None
+            self.time_axis.update()
+        previous, hover, visible = self._curve_cache, self._hover_series, self._visible_series
+        self._curve_cache = {}
         self._visible_series = {}
         self._series_color = {}
+        self._hover_series = {}
         normalize = self.norm_check.isChecked()
-        # 先保峰抽稀再 setData：见 peak_decimate 的说明，这是 paint 从 27ms
-        # 降到 13ms 的关键（pyqtgraph 自己降采样发生在收数之后的 O(n) 处理）。
         target = self._target_points()
-        for ch in self.channels.values():
+        for key, ch in self.channels.items():
             if ch.curve is None:
                 continue
-            t, v = ch.buf.series(tail)
-            if normalize and v.size:
-                vmin, vmax = float(np.nanmin(v)), float(np.nanmax(v))
+            if frozen:
+                data = self._paused_data.get(key)
+                if data is None:
+                    ch.curve.clear()
+                    continue
+                t, raw = data
+                start = t.searchsorted(t[-1] - tail)
+                t, raw = t[start:], raw[start:]
+            else:
+                # 先读版本，再取副本。若取数期间并发写入，下次至多多画一帧。
+                stamp = (ch.buf.revision, ch.curve, tail, normalize, target)
+                self._curve_cache[key] = stamp
+                if previous.get(key) == stamp:
+                    self._hover_series[ch.name] = hover[ch.name]
+                    self._visible_series[ch.name] = visible[ch.name]
+                    self._series_color[ch.name] = ch.color
+                    t = hover[ch.name][0]
+                    if t.size and (self._plot_end is None or t[-1] > self._plot_end):
+                        self._plot_end = float(t[-1])
+                    continue
+                t, raw = self._plot_samples(ch, tail)
+                if t.size and (self._plot_end is None or t[-1] > self._plot_end):
+                    self._plot_end = float(t[-1])
+            v = raw
+            finite = np.isfinite(raw)
+            valid = bool(finite.all())
+            if normalize and raw.size and finite.any():
+                values = raw if valid else raw[finite]
+                vmin, vmax = float(values.min()), float(values.max())
                 span = vmax - vmin
-                v = (v - vmin) / span if span > 1e-9 else np.zeros_like(v)
-            if t.size > target:
+                v = (raw - vmin) / span if span > 1e-9 else np.where(finite, 0., np.nan)
+            # 鼠标始终查未抽稀的样本。高亮点用屏幕纵坐标，读数用原值。
+            self._hover_series[ch.name] = (t, v, raw)
+            if not frozen and valid and t.size > target:
                 t, v = peak_decimate(t, v, target)
-            # skipFiniteCheck：窗口内无 NaN 时省掉 pyqtgraph 的逐点扫描。
-            ch.curve.setData(t, v, skipFiniteCheck=True)
+            ch.curve.setData(t, v, connect="all" if valid else "finite", skipFiniteCheck=valid)
             self._visible_series[ch.name] = (t, v)
             self._series_color[ch.name] = ch.color
-        self.empty_plot_text.setVisible(not self._visible_series)
-        # Y 自适应：走自己的带迟滞慢跟随，**不用** pyqtgraph 的 autoRange
-        # （它每帧重算 + 0.02s 动画 → 曲线上下"呼吸"，见 _y_auto_follow 注释）。
+        if frozen:
+            self._pause_readout.set_channels((ch.name, ch.color) for ch in self.channels.values()
+                                             if ch.curve is not None)
+        self.empty_plot_text.setVisible(not any(ch.curve is not None for ch in self.channels.values()))
         if self.yauto_check.isChecked():
             self._yauto_on = True
             self._y_auto_follow()
-        if self.xauto_check.isChecked() and self._latest_t is not None:
-            # 示波器滚动：X 锁定为 [最新-窗口, 最新]
+        if self.xauto_check.isChecked() and self._plot_end is not None and (not frozen or window_changed):
+            # 暂停时允许自由缩放，改样式不能把手动放大的区间拉回最新数据。
             vb = self.plot.getViewBox()
             vb.disableAutoRange(axis=ViewBox.XAxis)
-            vb.setXRange(max(0.0, self._latest_t - tail), self._latest_t, padding=0)
+            if self._plot_end > 0.:
+                vb.setXRange(max(0.0, self._plot_end - tail), self._plot_end, padding=0)
 
     def _on_plot_mouse_moved(self, pos) -> None:
-        """鼠标在图上：十字线 + 每条曲线"最近采样点"高亮 + 贴鼠标的数值浮层。
-
-        2026-11-24 重做：原来只把 5 行文字丢在图区左下角，既看不出是哪个点，
-        也和鼠标位置对不上。现在：
-          · 按 x 二分找最近采样点，画出该点（颜色同曲线）；
-          · 浮层跟着鼠标走（右下 14px，靠近边缘自动翻到另一侧）；
-          · 列出当前所有可见曲线在该 x 上的采样值。
-        """
+        """实时读数跟随鼠标，暂停读数固定在通道树下。两者均查最接近的原始样本。"""
         if not hasattr(self, "_visible_series") or not hasattr(self, "_hover_tip"):
             return
         vb = self.plot.getPlotItem().vb
-        if not self.plot.sceneBoundingRect().contains(pos):
-            self._hide_hover()
+        if not vb.sceneBoundingRect().contains(pos):
+            self._hide_hover(keep_readout=True)
             return
         mouse_pt = vb.mapSceneToView(pos)
         self.vLine.setPos(mouse_pt.x())
         self.hLine.setPos(mouse_pt.y())
+        self.vLine.show()
+        self.hLine.show()
         rows = []
         spots = []
-        for name, (t, v) in self._visible_series.items():
-            if t is None or t.size == 0:
+        for name, (t, v, raw) in self._hover_series.items():
+            if not t.size:
                 continue
             # t 已按时间升序：二分定位比 nanargmin 全量扫描快两个数量级。
             idx = int(np.searchsorted(t, mouse_pt.x()))
@@ -4836,12 +5387,24 @@ class ScopeWindow(QMainWindow):
                 idx = t.size - 1
             elif idx > 0 and abs(t[idx - 1] - mouse_pt.x()) < abs(t[idx] - mouse_pt.x()):
                 idx -= 1
-            val = float(v[idx])
-            if not math.isfinite(val):
+            # 一批包可能共享主机时间，光标靠近哪一个纵坐标就读哪一个点。
+            stamp = float(t[idx])
+            if ((idx and t[idx-1] == stamp) or (idx+1 < t.size and t[idx+1] == stamp)):
+                left, right = t.searchsorted(stamp), t.searchsorted(stamp, side="right")
+                dist = np.abs(v[left:right] - mouse_pt.y())
+                dist[~np.isfinite(dist)] = np.inf
+                idx = left + int(dist.argmin())
+            height = float(v[idx])
+            if not math.isfinite(height):
                 continue
             color = self._series_color.get(name, "#cccccc")
-            rows.append((name, float(t[idx]), val, color))
-            spots.append({"pos": (float(t[idx]), val), "brush": pg.mkBrush(color)})
+            rows.append((name, f"{float(raw[idx]):,.2f}", self.time_axis.format_time(stamp)))
+            if self.plot_frozen:
+                # 空心环保留峰顶和采样点本身，避免实心色块挡住拐点。
+                spots.append({"pos": (stamp, height), "size": 9,
+                              "pen": pg.mkPen(color, width=1), "brush": pg.mkBrush(None)})
+            else:
+                spots.append({"pos": (stamp, height), "brush": pg.mkBrush(color)})
         if spots:
             self._hover_dots.setData(spots)
         else:
@@ -4849,8 +5412,13 @@ class ScopeWindow(QMainWindow):
         if not rows:
             self._hide_hover()
             return
-        head = f"t = {rows[0][1]:.3f} s"
-        body = "\n".join(f"{name}  {val:,.2f}" for name, _t, val, _c in rows[:10])
+        if self.plot_frozen:
+            self._pause_cursor_s = mouse_pt.x()
+            self.paused_text.setText(f"主图已暂停 · 游标 {self._pause_cursor_s:.3f} s")
+            self._pause_readout.set_values({name: (value, stamp) for name, value, stamp in rows})
+            return
+        head = f"游标 {mouse_pt.x():.3f} s    原值 · 采样时间"
+        body = "\n".join(f"{name}   {value}   {stamp}" for name, value, stamp in rows[:10])
         if len(rows) > 10:
             body += f"\n… 还有 {len(rows) - 10} 条"
         self._hover_tip.setText(head + "\n" + body)
@@ -4872,14 +5440,28 @@ class ScopeWindow(QMainWindow):
         self._hover_tip.raise_()
         self._hover_tip.show()
 
-    def _hide_hover(self) -> None:
-        """鼠标离开图区：收起浮层与高亮点（十字线留着也行，这里一并复位）。"""
+    def _on_plot_range_changed(self, *_):
+        # 缩放或平移后，旧游标的像素位置已不再指向原数据。
+        if self.plot_frozen and self._pause_cursor_s is not None:
+            self._hide_hover()
+
+    def _hide_hover(self, *, keep_readout=False) -> None:
+        """移出图区时可以滚动查看刚才的暂停读数。换视图或数据后清除。"""
         tip = getattr(self, "_hover_tip", None)
         if tip is not None:
             tip.hide()
+        if self.plot_frozen and hasattr(self, "_pause_readout"):
+            if keep_readout and self._pause_cursor_s is not None:
+                self.paused_text.setText(f"暂停 · 上次游标 {self._pause_cursor_s:.3f} s")
+            else:
+                self._pause_cursor_s = None
+                self.paused_text.setText("主图已暂停 · 移入曲线查读数")
+                self._pause_readout.set_values({})
         dots = getattr(self, "_hover_dots", None)
         if dots is not None:
             dots.clear()
+            self.vLine.hide()
+            self.hLine.hide()
 
     def _on_plot_double_click(self, ev) -> bool:
         """双击图区：加一条水平标记线；双击已有标记线（±6px）= 删除它。
@@ -4950,8 +5532,10 @@ class ScopeWindow(QMainWindow):
         self._h_markers = []
 
     def _on_abstime_toggled(self, checked: bool) -> None:
-        RelativeTimeAxis.absolute = checked
-        self.plot.getPlotItem().update()
+        self.time_axis.absolute = checked
+        self.time_axis.picture = None
+        self.time_axis.update()
+        self._hide_hover()
 
     def _apply_y_limits(self) -> None:
         if self._loading_layout:
@@ -5039,8 +5623,8 @@ class ScopeWindow(QMainWindow):
 
     def _set_angle_baseline_now(self, axis=None) -> None:
         """axis: 16=仅ROLL, 17=仅PITCH, None=双轴。落盘：重启后自动恢复零位。"""
-        if self.cl_enabled and self._cl_mode == "c1_position":
-            self._stop_closed_loop("混合模式角度基准已更改", popup=False)
+        if self.cl_enabled and self._cl_mode != "position":
+            self._stop_closed_loop("角度基准已更改", popup=False)
         for j in ((axis,) if axis in (16, 17) else (16, 17)):
             self._set_baseline_from_current(j)
         if self.cl_enabled and self._cl_mode == "position":
@@ -5112,6 +5696,27 @@ class ScopeWindow(QMainWindow):
             self._ctrl_status(f"☐ {name} 已取消：不下发任何命令；重新使能后活动域不含它")
         self._save_layout()
 
+    def _enable_tension_reason(self):
+        if self._stop_pending:
+            return "正在处理急停，请等待停机收尾"
+        if self._protect_trip is None and not self._want_closed_loop:
+            return None
+        limits = self._tension_limits()
+        if limits is None:
+            return "张力上下限非法，禁止使能"
+        if self._protect_trip is not None:
+            fb = self._capture_feedback()
+            if fb.tension_error() or fb.tension[0] <= self._estop_at:
+                return "直停后请先确认三缆张力反馈有效并已更新"
+            ceiling = min(limits.working, self._protect_trip.working)
+            if max(fb.tension[1]) > ceiling:
+                return f"直停后仍超张力上限 {ceiling:g} N，请检查残余张力"
+        sample = self._tension_last
+        if sample and 0 <= time.perf_counter() - sample[0] <= STALE_MS / 1000:
+            if limits.exceeded(sample[1]):
+                return "张力超过直停上限，禁止使能"
+        return None
+
     def _enable_gate_check(self):
         """使能直控门禁（纯读，供按钮与拒绝弹窗 1Hz 复查共用）。
 
@@ -5120,6 +5725,9 @@ class ScopeWindow(QMainWindow):
         多圈未知不算拒绝（走自动归零分支），不在此列。"""
         if not self.connected:
             return "未连接", False
+        reason = self._enable_tension_reason()
+        if reason:
+            return reason, True
         motors = self._enabled_motors()
         if not motors:
             return "⛔ 未勾选任何绳：先在右侧 M27-M29 行勾选要使能的绳", True
@@ -5142,7 +5750,7 @@ class ScopeWindow(QMainWindow):
         return f"P4 舵机过载{(' ' + motors) if motors else ''}，检查负载后重新使能"
 
     def _cancel_direct_motion(self, reason: str, *, discard_tx: bool = True) -> None:
-        self.armed = False
+        self.armed = self._enabling = False
         self._stop_closed_loop(reason, hold=False, popup=False)
         self._ramp_timer.stop()
         self._ramp_state.clear()
@@ -5174,11 +5782,11 @@ class ScopeWindow(QMainWindow):
     def _on_enable_direct(self) -> None:
         # Go / 回零 / 启动闭环都可请求自动使能。保护停机后只能由显式使能恢复。
         overload = self._p4_overload_reason()
-        if overload and (self._pending_target is not None or self._want_closed_loop
+        if (overload or self._lease_blocked or self._protect_trip is not None) and (self._pending_target is not None or self._want_closed_loop
                          or self._want_goto_zero):
             self._pending_target = None
             self._want_closed_loop = self._want_goto_zero = False
-            self._reject("使能直控", overload)
+            self._reject("使能直控", overload or "保护已锁定，请检查设备并手动重新使能")
             return
         reason, clear_pending = self._enable_gate_check()
         if reason:
@@ -5190,6 +5798,21 @@ class ScopeWindow(QMainWindow):
             self._reject("使能直控", reason,
                          recheck=lambda: self._enable_gate_check()[0])
             return
+        if self._lease_blocked:
+            if self.rx_thread is None or self.rx_thread.stop_event.is_set():
+                self._ctrl_status("串口线程不可用，请重新连接")
+                return
+            fb = self._capture_feedback()
+            if (not 0 <= fb.now - fb.status_at <= P4_MAX_S or
+                    any(not math.isfinite(v) or not 0 <= fb.now - ts <= POSE_MAX_S
+                        for ts, v in fb.motor)):
+                self._ctrl_status("重新使能失败：等待有效 P4 状态及电机反馈")
+                return
+            with self._stop_lock:
+                if self._stop_pending:
+                    return
+                self._lease_blocked = False
+                self.rx_thread.block_normal = False
         motors = self._enabled_motors()
         mask = self._enabled_motor_mask()
         unknown = self.status_info.get("multiturn_unknown", 0) & mask
@@ -5204,6 +5827,9 @@ class ScopeWindow(QMainWindow):
     def _on_reset(self) -> None:
         if not self.connected:
             self._ctrl_status("未连接")
+            return
+        if self._lease_blocked:
+            self._ctrl_status("保护已锁定，请先检查设备并手动重新使能，复位不能解锁")
             return
         self._cancel_direct_motion("复位")
         if self._send_bytes(build_reset_cmd()):
@@ -5246,8 +5872,19 @@ class ScopeWindow(QMainWindow):
                 return
             self._scope_retry = 0
             self._admit_timer.stop()
-            self.armed = True
-            self.estop_latched = False
+            if self._lease_blocked:
+                return
+            reason = self._enable_tension_reason()
+            if reason:
+                self._request_estop(reason)
+                return
+            with self._stop_lock:
+                if self._lease_blocked:
+                    return
+                self.armed = True
+                self._enabling = False
+                self._protect_trip = None
+                self.estop_latched = False
             self._set_arm_light()
             # 使能不再重标零位（2026-11-02 用户 BUG 报告；10-29 诊断亦指出使能
             # 确认恰逢上电噪声峰值、是最糟的归零时机）：已有基准（📐 设置或
@@ -5257,7 +5894,7 @@ class ScopeWindow(QMainWindow):
                 self._save_layout()
             for m in SERVO_TARGETS:
                 v = self.channels[f"m{m}_abs"].buf.last()
-                self.targets[m] = 0 if math.isnan(v) else int(v)
+                self.targets[m] = int(v) if math.isfinite(v) else None
                 self._update_motor_info(m)
             self._record_motor_origins()
             if self._want_closed_loop:
@@ -5273,7 +5910,8 @@ class ScopeWindow(QMainWindow):
                 self._pending_target = None
                 base = self.targets.get(motor)
                 if base is None:
-                    base = self._motor_pos_now(motor)
+                    self._ctrl_status(f"M{motor} 缺少实测位置，手动目标已取消")
+                    return
                 self._send_motor_target(
                     motor, base + direct_delta(motor, rel, self._direct_sign))
                 self._ctrl_status(f"自动使能完成，M{motor} 相对 {rel:+d} → 绝对 {base + rel:+d}")
@@ -5285,6 +5923,9 @@ class ScopeWindow(QMainWindow):
                 + "：小步长点动测方向")
             return
         if self._admit_poll >= 12:
+            self._enabling = False
+            if self._protect_trip is not None:
+                self._block_lease()
             self._admit_timer.stop()
             self._want_closed_loop = self._want_goto_zero = False
             self._pending_target = None
@@ -5294,7 +5935,7 @@ class ScopeWindow(QMainWindow):
                 self._reject("使能直控", self._p4_overload_reason())
             elif state == 0 and self.estop_latched:
                 self._reject("使能直控",
-                             "⛔ 使能被拒：E-STOP 锁存（点「复位」后重试）")
+                             "⛔ 使能被拒，请检查急停状态和设备反馈")
             else:
                 self._reject(
                     "使能直控",
@@ -5345,8 +5986,9 @@ class ScopeWindow(QMainWindow):
         # 固件的 ACTIVE_SCOPE 只在 owner=NONE、未使能时接受，否则静默拒绝。急停后
         # 立刻重新使能时状态机可能还没收敛，活动域就会停在上一次的单电机掩码上，
         # 表现为"点动能动、一键紧绳只有一台动"（2026-11-03 实机）。
-        self._send_bytes(build_stop_cmd())
-        self._send_bytes(build_reset_cmd())
+        if not self._send_bytes(build_stop_cmd()) or not self._send_bytes(build_reset_cmd()):
+            self._ctrl_status("使能失败：STOP 或 RESET 未入队")
+            return
         self.estop_latched = False
         # 活动域只含勾选的绳：固件就绪检查/离线故障/0xD3 命令都按此掩码收窄
         # （0xDE 单电机命令不走此掩码，故门禁另落在上位机各发送路径）。
@@ -5358,17 +6000,36 @@ class ScopeWindow(QMainWindow):
         self._enable_delay.start(150)
 
     def _finish_enable_start(self) -> None:
-        if not self.connected or self.estop_latched or self._enable_mask != self._enabled_motor_mask():
+        if (not self.connected or self.estop_latched or self._lease_blocked
+                or self._enable_mask != self._enabled_motor_mask()):
             return
-        if not self.last_servo_abs_all:
+        reason = self._enable_tension_reason()
+        if reason:
+            if self._protect_trip is not None:
+                self._block_lease()
+            self._reject("使能直控", reason)
             return
-        online = self.status_info.get("servo_online", 0)
-        targets = [v if online & (1 << i) else 0 for i, v in enumerate(self.last_servo_abs_all)]
-        self._admit_sent_at = time.monotonic()
+        fb = self._capture_feedback()
+        if self._protect_trip is not None and (
+                not 0 <= fb.now - fb.status_at <= P4_MAX_S or len(fb.abs_all) < 30 or
+                not all(map(math.isfinite, fb.abs_all)) or
+                any(not 0 <= fb.now - ts <= POSE_MAX_S for ts, _ in fb.motor)):
+            self._block_lease()
+            self._ctrl_status("直停后重新使能失败，等待有效 P4 状态和实测位置")
+            return
+        if not fb.abs_all:
+            return
+        self._enabling = True
+        online = fb.status.get("servo_online", 0)
+        targets = [v if online & (1 << i) else 0 for i, v in enumerate(fb.abs_all)]
+        self._admit_sent_at = time.perf_counter()
         self._prior_applied_generation = self.status_info.get("applied_generation")
         ok = self._send_bytes(build_start_cmd())
         ok = self._send_bytes(build_motor_pos_abs_cmd(targets)) and ok
         if not ok:
+            self._enabling = False
+            if self._protect_trip is not None:
+                self._block_lease()
             self._ctrl_status("使能发送失败")
             return
         self._admit_poll = 0
@@ -5387,7 +6048,7 @@ class ScopeWindow(QMainWindow):
             self.arm_light.setStyleSheet(
                 f"font-size: 13px; font-weight: bold; color: {AT.T('bad')}; padding: 2px;")
         elif self.estop_latched:
-            self.arm_light.setText("⛔ E-STOP 锁存（点「复位」后重新使能）")
+            self.arm_light.setText("⛔ 已锁定，请检查后手动使能直控")
             self.arm_light.setStyleSheet(
                 f"font-size: 13px; font-weight: bold; color: {AT.T('bad')}; padding: 2px;")
         else:
@@ -5445,11 +6106,15 @@ class ScopeWindow(QMainWindow):
         return max(base - MOTOR_SOFT_LIMIT, min(base + MOTOR_SOFT_LIMIT, tgt))
 
     def _motor_pos_now(self, motor: int) -> int:
-        """电机当前实际位置（无数据时回退到上一目标/起点）。"""
+        """闭环只能使用已经通过本拍门禁的 ABS 反馈。"""
+        fb = getattr(self._tick, "feedback", None)
+        if fb is None and getattr(self.rx_thread, "feedback", None) is not None:
+            fb = self._capture_feedback()
+        if fb is not None:
+            return int(fb.motor[motor - 27][1])
         v = self.channels[f"m{motor}_abs"].buf.last()
-        if v is None or math.isnan(v):
-            t = self.targets.get(motor)
-            return t if t is not None else self._soft_limit_base(motor)
+        if v is None or not math.isfinite(v):
+            raise ValueError(f"M{motor} 缺少实测位置")
         return int(v)
 
     def _send_motor_target(self, motor: int, tgt: int) -> None:
@@ -5478,7 +6143,12 @@ class ScopeWindow(QMainWindow):
             # 批量帧会带上 30 路目标，所以**其余两缆必须显式写成"原地保持"**：
             # 在跑的斜坡沿用它的当前步，其余用实测位置——不能沿用 self.targets，
             # 否则手推过之后的下一次点动会把别的绳拽回旧目标。
-            outs = {m: self._motor_pos_now(m) for m in SERVO_TARGETS}
+            try:
+                measured = {m: self._motor_pos_now(m) for m in self._enabled_motors()}
+            except ValueError as exc:
+                self._reject("直控目标", str(exc))
+                return
+            outs = measured.copy()
             for m in list(self._ramp_state):
                 v = self.targets.get(m)
                 if v is not None:
@@ -5488,7 +6158,7 @@ class ScopeWindow(QMainWindow):
                 outs, "DIRECT",
                 motor=motor, target=tgt, delta=tgt - start,
                 # 记下发送瞬间的实测，便于区分"发了没执行"还是"目标没变"
-                meas={m: self._motor_pos_now(m) for m in SERVO_TARGETS})
+                meas=measured)
             return
         self._ramp_state[motor] = {"target": tgt}
         if not self._ramp_timer.isActive():
@@ -5512,38 +6182,86 @@ class ScopeWindow(QMainWindow):
             return False
         for m, out in clean.items():
             self.targets[m] = out
+            # 直控的目标也上曲线/导出（原来这条通道只在闭环里被写，直控时恒空，
+            # 于是"指令 vs 实测"在直控下根本没有目标可画）。rel 用会话时基。
+            rel = self._latest_t
+            if rel is not None:
+                ch = self.channels.get(f"m{m}_tgt")
+                if ch is not None:
+                    ch.buf.append(rel, float(out))
         self._safety(why, outs=clean, **detail)
         return True
 
-    # ---------- 安全保护总开关（只剩闭环相关项） ----------
-    def _safety_on(self) -> bool:
-        """安全保护总开关。未构建控件时按 True（fail-safe）。"""
-        chk = getattr(self, "safety_check", None)
-        return True if chk is None else bool(chk.isChecked())
+    # ---------- 直控录制（2026-12-11 用户要求：速度/位置/时间可对应） ----------
+    def _record_direct_row(self) -> None:
+        """兼容旧版 50 Hz 对照表。延迟到达的定时回调不能重开上一轮文件。"""
+        if not self.cl_enabled or self._cl_stop_request is not None:
+            return
+        fp = getattr(self, "_direct_log_fp", None)
+        if fp is None:
+            return
+        try:
+            if getattr(self, "_direct_t0", None) is None:
+                self._direct_t0 = time.perf_counter()
+            t = time.perf_counter() - self._direct_t0
+            cells = [f"{t:.4f}"]
+            for m in SERVO_TARGETS:
+                def last(key, mm=m):
+                    ch = self.channels.get(f"m{mm}_{key}")
+                    v = ch.buf.last() if ch is not None else math.nan
+                    return "" if v is None or not math.isfinite(v) else f"{v:.0f}"
+                tgt = self.targets.get(m)
+                cells += [last("abs"), last("raw"), last("speed"), last("load"),
+                          "" if tgt is None else str(int(tgt))]
+            fp.write(",".join(cells) + "\n")
+            self._direct_log_n = getattr(self, "_direct_log_n", 0) + 1
+            if self._direct_log_n % 20 == 0:
+                fp.flush()
+        except (OSError, TypeError, ValueError):
+            self._direct_log_close()
 
-    def _on_safety_toggled(self, checked: bool) -> None:
-        """关闭安全保护需确认一次；之后状态栏持续告警并记 safety 日志。"""
-        if not checked:
-            if not (os.environ.get("MMHAND_NO_CONFIRM") == "1" or not self.isVisible()):
-                ret = QMessageBox.question(
-                    self, "关闭安全保护",
-                    "关闭后：闭环守卫不再 fail-closed（阈值非法也照跑）、\n"
-                    "力控模式的每拍限幅不再生效（步长可一跳几千 counts）。\n"
-                    "（位置模式的领先量闸门不归此开关管；直控与一键松绳本来就\n"
-                    "不做张力检测，也不受此开关影响。）\n\n"
-                    "确定关闭？",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-                if ret != QMessageBox.Yes:
-                    self.safety_check.blockSignals(True)
-                    self.safety_check.setChecked(True)
-                    self.safety_check.blockSignals(False)
-                    self._ctrl_status("安全保护保持开启", log=False)
-                    return
-            self._ctrl_status("⚠ 安全保护已关闭：闭环守卫不再 fail-closed（风险自负）")
-            self._safety("SAFETY_OFF")
-        else:
-            self._ctrl_status("🛡 安全保护已开启：闭环按张力守卫与斜率限制执行")
-            self._safety("SAFETY_ON")
+    def _direct_log_open(self) -> None:
+        """仅在闭环启动成功后按需创建旧格式文件。"""
+        self._direct_log_close()
+        if not DIRECT_LOG_ON or not self.cl_enabled or self._cl_stop_request is not None:
+            return
+        try:
+            d = REPO_ROOT / "run_data" / "direct"
+            d.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            path = d / f"direct_{stamp}.csv"
+            n = 2
+            while path.exists():
+                path = d / f"direct_{stamp}_{n}.csv"
+                n += 1
+            fp = io.open(path, "w", encoding="utf-8", newline="")
+            fp.write(f"# 直控录制 {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+            fp.write("# t_s 从本文件首次记录起算（perf_counter，微秒级分辨率）\n")
+            fp.write("# abs=多圈位置[counts] raw=单圈 speed=舵机自报速度[c/s] "
+                     "load=负载 tgt=本帧下发的目标[counts]\n")
+            header = ["t_s"]
+            for m in SERVO_TARGETS:
+                header += [f"M{m}_abs", f"M{m}_raw", f"M{m}_speed", f"M{m}_load", f"M{m}_tgt"]
+            fp.write(",".join(header) + "\n")
+            self._direct_log_fp = fp
+            self._direct_log_path = str(path)
+            self._direct_log_n = 0
+            self._direct_t0 = None
+        except OSError:
+            self._direct_log_fp = None
+
+    def _direct_log_close(self) -> None:
+        fp = getattr(self, "_direct_log_fp", None)
+        if fp is not None:
+            try:
+                fp.close()
+            except OSError:
+                pass
+            n = getattr(self, "_direct_log_n", 0)
+            name = os.path.basename(getattr(self, "_direct_log_path", "") or "")
+            if n:
+                self._ctrl_status(f"⏺ 直控数据已存（{n} 行）: {name}", log=False)
+        self._direct_log_fp = None
 
     def _safety(self, action: str, **fields) -> None:
         """写一行安全取证日志（连上设备时才写；测试/离线不产生垃圾）。"""
@@ -5553,10 +6271,13 @@ class ScopeWindow(QMainWindow):
         last = self._tension_last
         if last is not None:
             info["f"] = "/".join(f"{v:.2f}" for v in last[1])
-            info["age_ms"] = int((time.monotonic() - last[0]) * 1000)
+            info["age_ms"] = int((time.perf_counter() - last[0]) * 1000)
         else:
             info["f"] = "-"
         info.update(fields)
+        experiment = self._experiment
+        if experiment is not None and action not in ("CL_START", "CL_STOP"):
+            experiment.event(action, info)
         safety_log(action, **info)
 
     def _auto_zero_baselines(self) -> bool:
@@ -5596,9 +6317,15 @@ class ScopeWindow(QMainWindow):
         if outs:
             if self._ramp_first_tick:
                 # 批量帧也带其余绳：启动斜坡时按实测保持，之后沿用已发目标。
-                for m in SERVO_TARGETS:
-                    if m not in outs:
-                        outs[m] = self._motor_pos_now(m)
+                try:
+                    for m in self._enabled_motors():
+                        if m not in outs:
+                            outs[m] = self._motor_pos_now(m)
+                except ValueError as exc:
+                    self._ramp_state.clear()
+                    self._ramp_timer.stop()
+                    self._ctrl_status(f"斜坡已取消，{exc}")
+                    return
                 self._ramp_first_tick = False
             if not self._send_direct_targets(outs, "RAMP"):
                 self._ramp_state.clear()
@@ -5635,7 +6362,11 @@ class ScopeWindow(QMainWindow):
             return
         # 2026-12-02：直控方向按 DIRECT_SIGN（C2/M28 反向）—— 你按 +，它就 +
         real = direct_delta(motor, delta, self._direct_sign)
-        tgt = self._relative_target_base(motor) + real
+        try:
+            tgt = self._relative_target_base(motor) + real
+        except ValueError as exc:
+            self._reject("点动", str(exc))
+            return
         self._send_motor_target(motor, tgt)
         self._ctrl_status(f"M{motor} → {tgt:+d} (Δ{delta:+d})", log=False)
 
@@ -5680,7 +6411,11 @@ class ScopeWindow(QMainWindow):
             self._ctrl_status(f"未使能 → 自动使能中，随后 M{motor} 相对 {rel:+d}")
             self._on_enable_direct()
             return
-        base = self._relative_target_base(motor)
+        try:
+            base = self._relative_target_base(motor)
+        except ValueError as exc:
+            self._reject("手动目标", str(exc))
+            return
         real = direct_delta(motor, rel, self._direct_sign)
         self._send_motor_target(motor, base + real)
         self._ctrl_status(f"M{motor} 基准 {base:+d} 相对 {rel:+d} → {base + real:+d}")
@@ -5710,7 +6445,8 @@ class ScopeWindow(QMainWindow):
             # 不阻止，只提示：实测 250Hz 在 1280Hz 采样下会挂死设备。
             self.tension_status.setText(
                 f"⚠ {hz:g}Hz 偏高：实测易致变送器挂死（需断电）；建议 200Hz")
-        sensor = ZnsvTransmitter(address=TENSION_MODBUS_ADDRESS, hz=hz)
+        sensor = ZnsvTransmitter(address=TENSION_MODBUS_ADDRESS, hz=hz,
+                                 serial_factory=open_tension_port)
         try:
             sensor.connect(port, baud)
         except Exception as exc:
@@ -5718,6 +6454,8 @@ class ScopeWindow(QMainWindow):
             self.tension_status.setText(f"张力：连接失败（{exc}）")
             return
         self._tension_sensor = sensor
+        self.tension_hz_combo.setCurrentText(f"{hz:g}")
+        self._tension_link_saved.update(port=port, baud=str(baud), hz=f"{hz:g}")
         # 2026-11-25：波特率过低会**直接决定**张力更新率，必须说清楚。
         # 一帧事务 = 45 字节 × 10 bit：
         #   9600 → 46.9 ms/帧 ⟹ 最多 ~21 Hz（控制环 100 Hz 会 5 拍才拿到新值）
@@ -5735,7 +6473,6 @@ class ScopeWindow(QMainWindow):
         self._tension_port_name = f"{port}@{baud}"
         # 2026-11-25：轮询交给独立线程（GUI-QTimer 方案实测只有 ~15 Hz）
         self._tension_feed_count = 0
-        self._tension_arrivals.clear()
         self._tension_thread = _TensionPollThread(self, sensor, port, baud)
         self._tension_thread.finished.connect(self._tension_worker_finished)
         self._refresh_cl_param_cache()  # 首帧就能读取 GUI 侧参数快照
@@ -5768,6 +6505,9 @@ class ScopeWindow(QMainWindow):
         self._tension_feed(raws)
 
     def _tension_disconnect(self, reason: str = "") -> None:
+        if self.cl_enabled and self._cl_mode != "position":
+            self._stop_closed_loop("张力连接正在关闭")
+        self._tension_last = None
         self._tension_poll_timer.stop()
         th = self._tension_thread
         if th is not None:
@@ -5793,14 +6533,16 @@ class ScopeWindow(QMainWindow):
         self._tension_sensor = None
         if self.rt_window is not None:
             self.rt_window.estimate_panel.invalidate_reference()
-        if self._cl_mode == "c1_position":
-            self._tension_last = None
+        self._tension_last = None
+        if self.cl_enabled and self._cl_mode != "position":
+            self._stop_closed_loop("张力连接已断开")
         safety_log("TENSION_LINK", port=self._tension_port_name, state="closed",
                    reason=reason or "手动断开")
         if self.tension_btn is not None:
             self.tension_btn.setText("连接")
         if self.tension_status is not None:
             note = f"（{reason}）" if reason else ""
+            self.tension_status.setToolTip("")
             self.tension_status.setText(f"张力：已断开{note}")
         if getattr(self, "_close_after_tension", False):
             self._close_after_tension = False
@@ -5814,25 +6556,18 @@ class ScopeWindow(QMainWindow):
                      for i, ch in enumerate(self._tension_ch_map)]
         except IndexError:
             return   # 映射越界：丢帧保运行（映射来自 UI 下拉，1..8 恒合法，防御性保留）
-        # 2026-11-23 晚**撤销**"混合模式把 C2/C3 置 NaN"（原为本地未提交改动）。
-        # 初衷是"C2/C3 不参与该模式控制，别显示假数"，但代价是：
-        #   · τ=R·f 与张紧 t 是三缆加权和 → 两路 NaN 把 C1 的好数据一起毒成 NaN；
-        #   · 缆卡 / 力状态曲线 / calib 记录 / 诊断 CSV 只能看到 C1；
-        #   · 用户要求"所有模式都能看到三缆张力"。
-        # 控制侧并不使用 C2/C3：混合模式在 `_cl_tick` 提前 return、`_tension_guard`
-        # 不参与，`_c1_position_feedback` 只读 f1。故显示真值不改任何控制/安全行为。
+        # 所有模式保留三缆读数。混合模式也对角度绳执行过载和有效性检查。
         self._tension_raws_last = tuple(raws)
         zero = self._tension_zero
         self._tension_feed_count += 1
-        self._tension_arrivals.append(time.perf_counter())
         dec = self._tension_feed_count % 5 == 0
         for i, (series, disp, v) in enumerate(zip(self._tension_hist,
                                                   self._tension_hist_disp, fvals)):
             rel_v = v - (zero[i] if zero is not None else 0.0)   # 走势画相对值
             series.append(rel_v)
             if dec:
-                disp.append(rel_v)      # 1/5 抽稀进显示缓冲（1500 点=30s）
-        self._on_tension_sample(*fvals)
+                disp.append(rel_v)
+        self._on_tension_sample(*fvals, raws=self._tension_raws_last)
 
     def _tension_set_zero(self) -> None:
         """本地零位：把最新一帧绝对张力记为零点（只影响观测台显示与走势；
@@ -5840,7 +6575,7 @@ class ScopeWindow(QMainWindow):
         if self._tension_last is None:
             self.tension_status.setText("张力：还没有数据，无法设零位")
             return
-        if time.monotonic() - self._tension_last[0] > 1.0:
+        if not 0 <= time.perf_counter() - self._tension_last[0] <= STALE_MS / 1000:
             self.tension_status.setText("张力：最新一帧已过期，等新数据再设零位")
             return
         self._tension_zero = list(self._tension_last[1])
@@ -5866,10 +6601,9 @@ class ScopeWindow(QMainWindow):
             return
         if self._tension_ch_map[cable_idx] == ch:
             return
-        if cable_idx == self._hybrid_return_index and self._cl_mode == "c1_position":
-            if self.cl_enabled:
-                self._stop_closed_loop(f"C{cable_idx + 1} 复位绳的张力通道已更改")
-            self._tension_last = None
+        if self.cl_enabled and self._cl_mode != "position":
+            self._stop_closed_loop(f"C{cable_idx + 1} 张力通道已更改")
+        self._tension_last = None
         self._tension_ch_map[cable_idx] = ch
         if self.rt_window is not None:
             self.rt_window.estimate_panel.channel_changed(cable_idx)
@@ -5919,15 +6653,14 @@ class ScopeWindow(QMainWindow):
         self.tension_status.setText("张力：已排队 全部去皮归零")
 
     def _tension_observer_zero_changed(self, channel: int | None = None) -> None:
-        selected = self._hybrid_return_index
-        if self._cl_mode == "c1_position" and (channel is None or channel == self._tension_ch_map[selected]):
-            if self.cl_enabled:
-                self._stop_closed_loop(f"C{selected + 1} 复位绳的张力零点已更改")
+        if channel is None or channel in self._tension_ch_map:
+            if self.cl_enabled and self._cl_mode != "position":
+                self._stop_closed_loop("张力零点已更改")
             self._tension_last = None
         if self.rt_window is not None and (channel is None or channel == self._tension_ch_map[0]):
             self.rt_window.estimate_panel.invalidate_reference()
 
-    def _tension_status_refresh(self) -> None:
+    def _tension_status_refresh(self, stats=None) -> None:
         """链路状态 ~1Hz + 连接按钮文字同步；含最近一条写命令回执。"""
         s = self._tension_sensor
         if self.tension_btn is not None:
@@ -5936,6 +6669,7 @@ class ScopeWindow(QMainWindow):
             return
         if s is None:
             self.tension_status.setText("张力：未连接")
+            self.tension_status.setToolTip("")
             return
         received = s.received_at  # 本次串口会话最近一帧，由驱动的 perf_counter 打戳
         age_s = time.perf_counter() - received if received is not None else None
@@ -5945,9 +6679,24 @@ class ScopeWindow(QMainWindow):
         extra = f"  ⚠{s.error}" if s.error else ""
         last_write = s.last_write
         write = f"  写:{last_write[0]}→{last_write[1]}" if last_write else ""
-        cutoff = time.perf_counter() - 1.0
-        rate = sum(t > cutoff for t in tuple(self._tension_arrivals))
-        rate_txt = f" 实收{rate}Hz"
+        if stats is None:
+            stats = getattr(s, "link_stats", dict)()
+        target = stats.get("tension_target_hz", TENSION_POLL_HZ)
+        latency = stats.get("tension_latency_ms")
+        transport = f"FTDI {latency} ms" if latency else stats.get("tension_transport", "VCP")
+        fallback = stats.get("tension_fallback")
+        if fallback:
+            transport += "（低延迟未启用）"
+        rate_txt = f"  {transport}  设定{target:g}Hz 实收{stats.get('tension_rx_hz', 0)}Hz"
+        if target > TENSION_POLL_HZ_WARN:
+            rate_txt += " ⚠ 高频可能导致变送器停止响应，建议200Hz"
+        tip = ["实收为最近一秒通过校验的重量帧数。FTDI 延迟为驱动回读值。"]
+        if stats.get("tension_rtt_p95_ms") is not None:
+            tip.append(f"请求到收齐回复 P95 {stats['tension_rtt_p95_ms']} ms，"
+                       f"最大收帧间隔 {stats['tension_gap_max_ms'] or '—'} ms")
+        if fallback:
+            tip.append(f"已使用普通串口。原因为 {fallback}")
+        self.tension_status.setToolTip("\n".join(tip))
         thread = self._tension_thread
         state = thread.link_status if thread is not None else ""
         if age_s is not None and age_s >= 1.0 and not state:
@@ -5963,22 +6712,30 @@ class ScopeWindow(QMainWindow):
         t0（_connect_poll），基准始终一致。P1 修复（2026-11-04）：张力类
         通道原先直接存开机绝对秒，与其它通道的相对秒混画时整体跑出视野。"""
         if self.t0 is None:
+            # 用收帧时刻推算零点，扣除等待 GUI 取包的时间。
             self.t0 = now
-            global SCOPE_WINDOW_T0
-            SCOPE_WINDOW_T0 = time.time()
+            self._session_wall_t0 = time.time() - (time.perf_counter() - now)
         return now - self.t0
 
-    def _on_tension_sample(self, f1: float, f2: float, f3: float) -> None:
+    def _on_tension_sample(self, f1: float, f2: float, f3: float, *, raws=None) -> None:
         """张力样本落点（ZNSV 驱动经通道映射×系数换算后调用）：推通道缓冲并记录
-        最新样本（时间戳供年龄计算与守卫的 300ms 过期判定）。"""
-        now = time.monotonic()
+        最新样本（使用收到张力帧时的单调时间）。"""
+        now = time.perf_counter()
+        sample = (now, (f1, f2, f3))
+        self._tension_last = sample
+        experiment = self._experiment
+        if experiment is not None:
+            raw = raws if raws is not None else (None,) * 8
+            experiment.put("tension", now, (*raw, f1, f2, f3))
+        if self.cl_enabled or (self._enabling and (self._protect_trip or self._want_closed_loop)):
+            self._trip_if_over(sample, self._published_limits)
         rel = self._session_rel(now)
-        for i, v in enumerate((f1, f2, f3), start=1):
+        for i, v in enumerate(sample[1], start=1):
             ch = self.channels.get(f"tension_f{i}")
             if ch is not None:
                 ch.buf.append(rel, v)
-        self._tension_last = (now, [f1, f2, f3])
         self._push_force_obs_curves(rel)
+        self._tension_plot_dirty = True  # 单独连接张力口也能刷新主图
         self._update_recovery_flag([f1, f2, f3])
 
     def _update_recovery_flag(self, fvals) -> None:
@@ -6008,12 +6765,15 @@ class ScopeWindow(QMainWindow):
         """τ 双向 + 张紧 t 常驻曲线（数据驱动：连着张力串口+有位姿就画，
         不依赖闭环运行——观测者视角，与控制解耦）。rel=会话相对秒。
 
-        τ 用与控制律同一条 θ_model 链（含 δ、0.1° 缓存）；无 n̂ 的位姿
+        τ 用与控制律同一条 θ_model 链（含 δ）；无 n̂ 的位姿
         t 记 NaN（曲线断口=该位姿张紧在几何上不可定义）。"""
         pose = self._wrist_pose_now()
         if pose is None:
             return
-        fvals = self._tension_last[1]
+        last = self._tension_last
+        if last is None or any(not math.isfinite(v) or v < F_SENSOR_MIN_N for v in last[1]):
+            return
+        fvals = last[1]
         tau = self._tau_meas(pose[0], pose[1], fvals)
         if tau is not None:
             ch_r = self.channels.get("force_tau_roll_meas")
@@ -6035,6 +6795,7 @@ class ScopeWindow(QMainWindow):
     def _set_tension_guard_saved(self, key: str, text: str) -> None:
         """守卫阈值文本实时镜像进持久存档（textChanged 驱动，无感同步）。"""
         self._tension_guard_saved[key] = text
+        self._publish_limits()
 
     def _set_tension_link_saved(self, key: str, text: str) -> None:
         """观测台串口号/波特率/频率选择实时镜像进持久存档。"""
@@ -6058,43 +6819,35 @@ class ScopeWindow(QMainWindow):
         return hz
 
     def _tension_guard(self, roll_deg: float, pitch_deg: float):
-        """闭环内每拍调用：过载→停闭环；返回 (ev | None, 提示文本 | None)。
-
-        阈值来自 _effective_flimits（PLAN v8.2 D5 单源：边界行与守卫框取严）
-        ——守卫框留空时边界行兜底，位置模式始终有过载停环。"""
-        fmin_eff, fmax_eff, ok = self._effective_flimits()
-        if not ok:
-            if self._safety_on():
-                # fail-closed：阈值不合法时"守卫未启用"等于没有保护，必须停环。
-                self._stop_closed_loop("张力阈值非法（需 fmin<fmax）：守卫无法生效")
-                return None, "⚠阈值非法 → 已停环（不放行无保护的闭环）"
-            return None, "⚠阈值非法（安全保护已关）→ 守卫未启用"
-        if self._tension_last is None:
+        """使用直停值复核有效样本。分配和最终收绳限制使用独立的工作上限。"""
+        limits = self._tension_limits()
+        if not limits:
+            self._stop_closed_loop("张力阈值非法，无法执行过载保护")
+            return None, "⚠ 张力阈值非法"
+        last = self._control_tension()
+        if last is None:
             return None, None
-        ts, fvals = self._tension_last
-        age_ms = (time.monotonic() - ts) * 1000.0
+        ts, fvals = last
+        age_ms = (time.perf_counter() - ts) * 1000.0
         dr, dp = (self.wrist_calib.zero_offset_deg
                   if self.wrist_calib is not None else (0.0, 0.0))
-        try:
-            cfg = TensionConfig(f_min_n=fmin_eff, f_max_n=fmax_eff)
-        except ValueError:
-            return None, "⚠阈值非法（需 fmin<fmax）→ 守卫未启用"
+        # 力封闭所用的实测几何也用于观测，避免几何失效被误报为张力过期。
+        # 样本入口和控制拍入口已经先于几何计算执行了逐缆过载检查。
+        geometry = None
+        if self._cl_mode in ("impedance", "force", "tight", "c1_position"):
+            geometry, issue = self._force_geometry(roll_deg, pitch_deg)
+            if issue:
+                self._stop_closed_loop(issue)
+                return None, issue
+        cfg = TensionConfig(f_min_n=limits.minimum, f_max_n=limits.stop)
         ev = tension_evaluate(fvals, age_ms, cfg,
                               # 2026-11-23：和 `_force_geo` 用同一套模型角换算
                               # （原来漏了 roll 换号 → 守卫算 R 用的是镜像位姿，
                               #  与力控实际 R 不同号，τ 显示跟着乱）
                               math.radians(MODEL_AXIS_SIGN[0] * roll_deg + dr),
-                              math.radians(pitch_model_deg(pitch_deg) + dp))
+                              math.radians(pitch_model_deg(pitch_deg) + dp), geometry=geometry)
         if ev.flags & TENSION_OVERLOAD:
-            # 过载去抖（2026-11-23）：目标贴着 f_max 时，内环一次正常超调
-            # （实测 25.06~26.05）就会把环停掉，表现为"跑一会就自动停"。
-            # 连续 OVERLOAD_STOP_TICKS 拍（30 ms）都超限才真停，单拍毛刺放过。
-            self._overload_streak = getattr(self, "_overload_streak", 0) + 1
-            if self._overload_streak >= OVERLOAD_STOP_TICKS:
-                cables = "+".join(f"C{i+1}" for i, v in enumerate(ev.overload) if v)
-                self._stop_closed_loop(f"张力过载 {cables} ≥ {cfg.f_max_n:g}N")
-        else:
-            self._overload_streak = 0
+            self._trip_if_over(last, limits)
         return ev, f"f=[{fvals[0]:.1f},{fvals[1]:.1f},{fvals[2]:.1f}]N"
 
     # ---------- 标定数据记录（被动，不驱动电机） ----------
@@ -6107,7 +6860,7 @@ class ScopeWindow(QMainWindow):
 
     def _record_calib_row(self, roll: float, pitch: float) -> None:
         """_cl_tick 每拍调用：累积一行（角度/电机/张力 + R/n/τ/trim/ω/flags）。"""
-        now = time.monotonic()
+        now = time.perf_counter()
         if self._calib_rec is None:
             self._calib_rec = {
                 "t0": now, "t": [], "roll": [], "pitch": [],
@@ -6126,14 +6879,11 @@ class ScopeWindow(QMainWindow):
         rec["t"].append(now - rec["t0"])
         rec["roll"].append(roll)
         rec["pitch"].append(pitch)
-        for m, key in zip(SERVO_TARGETS, ("m27", "m28", "m29")):
-            rec[key].append(self.channels[f"m{m}_abs"].buf.last())
-        f_stale = (self._tension_last is None
-                   or (now - self._tension_last[0]) * 1000.0 > 300.0)
-        if f_stale:
-            fvals = (math.nan,) * 3
-        else:
-            fvals = self._tension_last[1]
+        fb = getattr(self._tick, "feedback", None) or self._capture_feedback()
+        for (_, value), key in zip(fb.motor, ("m27", "m28", "m29")):
+            rec[key].append(value)
+        f_stale = fb.tension_error() is not None
+        fvals = (math.nan,) * 3 if f_stale else fb.tension[1]
         for i, key in enumerate(("f1", "f2", "f3")):
             rec[key].append(fvals[i])
 
@@ -6177,7 +6927,7 @@ class ScopeWindow(QMainWindow):
             rec["omega_p"].append(math.nan)
         self._rec_prev = (now, roll, pitch)
         rec["mode"].append({"position": 0, "tension": 1,
-                            "tight": 2, "force": 3, "c1_position": 5}.get(self._cl_mode, -1))
+                            "tight": 2, "force": 3, "impedance": 4, "c1_position": 5}.get(self._cl_mode, -1))
         rec["flags"].append(flags)
 
     def _finalize_calib_rec(self) -> None:
@@ -6233,8 +6983,7 @@ class ScopeWindow(QMainWindow):
     def _load_wrist_calib(self, quiet: bool = False) -> None:
         """载入 wrist_calib.json；文件不存在/无效时用**内建默认**（不再要求手点）。
 
-        `wrist_calib.json` 现在是**可选覆盖**：k 的幅值是结构常数、符号由
-        「trim方向」反推、δ 默认 0 —— 正常机器不需要任何文件。
+        `wrist_calib.json` 可覆盖逐缆 k 及零偏 δ。收绳方向由 k 的符号推导。
         quiet=True 供启动自动载入：不写状态行，免得盖掉开机提示。
         """
         data = load_named_json("wrist_calib.json")
@@ -6294,11 +7043,14 @@ class ScopeWindow(QMainWindow):
         else:
             ed.setText(",".join(str(v) for v in ts))
 
-    def _wrist_pose_now(self):
+    def _wrist_pose_now(self, feedback=None):
         """当前腕部反馈位姿 (roll_deg, pitch_deg) | None（J16/J17 缺数据或未归零）。"""
         vals = []
+        fb = feedback or getattr(self._tick, "feedback", None)
+        if fb is None and getattr(self.rx_thread, "feedback", None) is not None:
+            fb = self._capture_feedback()
         for j in (16, 17):
-            raw = self._enc_filt_raw.get(j)
+            raw = fb.encoder[j-16][2] if fb is not None else self._enc_filt_raw.get(j)
             base = self.angle_baseline.get(j)
             if raw is None or base is None:
                 return None
@@ -6436,12 +7188,18 @@ class ScopeWindow(QMainWindow):
             return
         self._start_closed_loop()
 
-    def _start_cl_gate_reason(self):
+    def _start_cl_gate_reason(self, feedback=None):
         """启动闭环门禁（纯读，供按钮与拒绝弹窗 1Hz 复查共用）。
 
         覆盖：J16/17 数据 / 标定载入 / 力控张力新鲜度+参数快检 / 至少一绳 /
         P4 活动域。顺序与旧内联版一致；抽取后门禁先于一切副作用（拒绝时
         不再停斜坡/自动归零——失败不留痕，下次成功启动照常补做）。"""
+        if self._lease_blocked or self._protect_trip is not None:
+            return "保护已锁定，请检查反馈后手动重新使能"
+        if self._release_plan:
+            return "松绳尚未完成，禁止启动闭环"
+        if self._cl_loop is not None and self._cl_loop.isRunning():
+            return "上一次闭环尚未退出"
         for j in (16, 17):
             if self.angle_baseline[j] is None:
                 v = self.channels[f"enc_raw_{j}"].buf.last()
@@ -6454,26 +7212,55 @@ class ScopeWindow(QMainWindow):
                     "点「📥 重载标定（可选）」或重启上位机恢复内建默认")
         if self._cl_mode in ("force", "tension", "tight", "impedance"):
             last = self._tension_last
-            if last is None or (time.monotonic() - last[0]) > 0.5:
+            if last is None or not 0 <= time.perf_counter() - last[0] <= STALE_MS / 1000:
                 return "力控启动失败：无新鲜张力数据（先在观测台连接张力串口）"
-            # 参数合法性按模式各自校验（(0,0) 占位快检；逐拍还有真位姿检查）
-            pre = {"force": lambda: self._force_params_v2(0.0, 0.0),
-                   "tension": lambda: self._tension_params(),
-                   "impedance": lambda: self._impedance_params(0.0, 0.0),
-                   "tight": lambda: self._tight_params(0.0, 0.0, quiet=True)}[
-                self._cl_mode]()
-            if pre is None:
-                return "力控启动失败：力控参数非法（含 trim方向格式）"
+        fb = feedback if feedback is not None else self._capture_feedback()
+        limits = self._tension_limits()
+        if limits is None:
+            return "张力阈值非法，需 0 ≤ 下限 < 张力上限 < 直停上限 ≤ 200 N"
+        if (fb.tension is not None and 0 <= fb.now - fb.tension[0] <= STALE_MS / 1000
+                and limits.exceeded(fb.tension[1])):
+            return f"当前张力过载，超过直停上限 {limits.stop:g} N，禁止启动"
+        if self._cl_mode != "position":
+            issue = fb.pose_error() or fb.tension_error()
+            if issue:
+                return issue
+            # 未设置的轴将在起环时按本帧自动归零。
+            pose = tuple(0. if self.angle_baseline[j] is None else
+                         self._angle_delta(self._axis_deg(j, sample[2]), self.angle_baseline[j])
+                         for j, sample in zip((16, 17), fb.encoder))
+            if self._cl_mode != "tension":
+                geo, issue = self._force_geometry(*pose)
+                if issue:
+                    return issue
+            if self._cl_mode in ("force", "impedance"):
+                params = self._force_params_v2(*pose)
+                if params is None or (self._cl_mode == "impedance" and self._impedance_params(*pose) is None):
+                    return "力控启动失败：力矩或阻抗参数非法"
+                working = self._effective_flimits()[1]
+                window = preload_window(params.r_m, params.null_dir, 0., 0., params.f_min, working)
+                if window is None or params.preload_n > window[1]:
+                    return (f"当前姿态预紧无解，预紧下限 {params.preload_n:g} N，"
+                            f"逐缆张力范围 [{params.f_min:g}, {working:g}] N")
+            elif self._cl_mode == "tight" and self._tight_params(*pose, quiet=True) is None:
+                return "张紧启动失败：力控参数非法，请检查当前姿态的预紧可行区间和张紧参数"
+            elif self._cl_mode == "tension" and self._tension_params() is None:
+                return "力控启动失败：张力参数非法"
         if self._cl_mode == "c1_position":
             params = self._read_c1_position_params()
             if params is None:
                 return "混合模式：专用参数无效，请检查目标、增益和限幅"
-            _, _, reason = self._c1_position_feedback(params.c1.max_n, params.return_cable)
+            _, _, reason = self._c1_position_feedback(self._force_fmax(), params.return_cable)
             if reason is not None:
                 return f"混合模式：{reason}"
-            pose = self._wrist_pose_now()
-            if pose is not None and self._c1_position_geometry(*pose, params.return_cable) is None:
-                return "混合模式：姿态无效或两根角度绳无法独立控制双轴"
+            if pose is not None:
+                geo = self._c1_position_geometry(*pose, params.return_cable)
+                if geo is None:
+                    return "混合模式：姿态无效或两根角度绳无法独立控制双轴"
+                result = hybrid_solve.solve(geo.r_m, params.c1.target_n, params.c1.min_n,
+                                            params.c1.max_n, return_cable=params.return_cable)
+                if result is None or not result.feasible:
+                    return f"混合模式：三缆静力无解 [{params.c1.min_n:g}, {params.c1.max_n:g}] N"
         motors = self._enabled_motors()
         if self._cl_mode == "c1_position" and not set(MOTOR_FOR_CABLE).issubset(motors):
             return "混合模式：C1、C2、C3 对应的电机都需勾选"
@@ -6485,11 +7272,87 @@ class ScopeWindow(QMainWindow):
         if missing:
             return (f"⛔ 闭环启动失败：P4 活动域不含 {self._motor_list_text(missing)}"
                     f"（批量目标会被固件按活动域收窄）——先停止，再重新「使能直控」重建活动域")
+        if self._cl_mode in ("force", "impedance", "tight") and set(motors) != set(MOTOR_FOR_CABLE):
+            return "三缆分配需要同时启用 C1、C2、C3"
+        reason = self._feedback_error(fb, motors)
+        if reason:
+            return reason
+        if self._cl_mode != "position" and fb.tension_error():
+            return fb.tension_error()
+        if self._cl_mode in ("force", "impedance") and self._force_ff_gain() > 0:
+            if min(fb.tension[1]) < self._effective_flimits()[0] or min(fb.tension[1]) <= 0:
+                return "前馈启动前请检查张力零点和三缆预紧，张力应为正且不低于下限"
+        if fb.tension is not None and 0 <= fb.now - fb.tension[0] <= STALE_MS / 1000:
+            if any(math.isfinite(v) and v > limits.working for v in fb.tension[1]):
+                return "当前张力超过工作上限，禁止启动"
         return None
 
+    def _experiment_settings(self):
+        """仅 GUI 线程。保存输入框原文和开关，空白表示沿用控制器默认值。"""
+        settings = {k: v for k, v in self._cl_snap.items()
+                    if k not in ("__position", "__hybrid", "__c1", "__guards", "__limits")}
+        settings.update(
+            __c1=dict(self._cl_snap["__c1"]), __guards=dict(self._cl_snap["__guards"]),
+            hybrid_return_cable=self._hybrid_return_index + 1,
+            hybrid_pi=[[w.text() for w in row] for row in self._hybrid_pi_edits],
+            hybrid_ff_axes=[w.isChecked() for w in self._hybrid_ff_checks],
+            hybrid_solve_limit=self.cl_solve_check.isChecked(),
+            impedance_auto=getattr(self, "_imp_auto_on", False),
+            sweep=dict(enabled=self.sweep_check.isChecked(), axis=self.sweep_axis.currentText(),
+                       hz=self.sweep_freq.value(), amplitude=self.sweep_amp.value(),
+                       pitch_amplitude=self.sweep_amp_p.value(), center_zero=self.sweep_center0.isChecked()),
+            tension_channels=list(self._tension_ch_map))
+        return settings
+
+    def _experiment_notice(self, message):
+        # 延迟的保存提示只写消息区，不能覆盖刚发生的故障状态。
+        self.ctrl_log.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {message}")
+        if message.startswith("⚠"):
+            safety_log("RECORD_WARNING", message=message)
+
+    def _start_experiment(self, initial):
+        if not EXPERIMENT_LOG_ON or not self.cl_enabled or self._cl_stop_request is not None:
+            return
+        try:
+            self._experiment_writers = [t for t in self._experiment_writers if t.is_alive()]
+            self._experiment_config = self._experiment_settings()
+            calib = self.wrist_calib
+            limits = self._effective_flimits()[:2]
+            if self._cl_mode == "c1_position" and self._c1_position_params is not None:
+                return_params = self._c1_position_params.c1
+                limits = (return_params.min_n, return_params.max_n)
+            parameters = dict(
+                settings=self._experiment_config, control_period_s=CL_LOOP_PERIOD_S,
+                motors=sorted(self._cl_motor_on), motor_for_cable=MOTOR_FOR_CABLE,
+                motor_origin=dict(self._motor_origin), start_abs=[v for _, v in initial.motor],
+                start_tension_error=initial.tension_error(),
+                angle_baseline_deg=dict(self.angle_baseline), tension_N_per_raw=TENSION_N_PER_RAW,
+                tension_link=dict(self._tension_link_saved), force_limits_N=limits,
+                stop_limit_N=self._force_fmax(),
+                calibration=None if calib is None else dict(k_counts_per_m=list(calib.k_counts_per_m),
+                                                          zero_offset_deg=list(calib.zero_offset_deg)))
+            recording = wrist_experiment.Experiment(
+                self._cl_mode, parameters, lambda msg: self._ui_call(self._experiment_notice, msg))
+            self._experiment_writers.append(recording.thread)
+            self._experiment = recording
+            if hasattr(self.rx_thread, "experiment"):
+                self.rx_thread.experiment = recording
+        except Exception as exc:
+            self._experiment_notice(f"⚠ 无法启动自动记录：{exc}")
+
+    def _finish_experiment(self, reason):
+        recording = self._experiment
+        if recording is not None:
+            self._experiment = None
+            if getattr(self.rx_thread, "experiment", None) is recording:
+                self.rx_thread.experiment = None
+            recording.stop(reason)
+
     def _start_closed_loop(self) -> None:
-        reason = self._start_cl_gate_reason()
+        initial = self._capture_feedback()
+        reason = self._start_cl_gate_reason(initial)
         if reason:
+            self._imp_auto_on = False
             self._reject("启动闭环", reason,
                          recheck=self._start_cl_gate_reason)
             return
@@ -6507,8 +7370,7 @@ class ScopeWindow(QMainWindow):
             # 2026-11-10 修复①：origin 记的是「使能那一刻」的位置。使能后点动过
             # （或重力下沉），启动闭环会先朝旧起点跳一段。位置模式的起点改用
             # 启动时的实测位置；无数据的电机保留原值。
-            for m in SERVO_TARGETS:
-                v = self.channels[f"m{m}_abs"].buf.last()
+            for m, (_, v) in zip(SERVO_TARGETS, initial.motor):
                 if v is not None and not math.isnan(v):
                     self._motor_origin[m] = int(v)
                     # 同时把"上一帧指令"对齐到实测：这样首拍就没必要再从旧指令
@@ -6542,7 +7404,7 @@ class ScopeWindow(QMainWindow):
             # （与 _apply_force_step 同序，MOTOR_FOR_CABLE 换序时基准跟着换）。
             # 旧实现取 targets（上次指令），但力控下发不写 targets，重启会把
             # 基准退回力控前的旧目标 → 第一拍目标跳变（trim 被整段丢掉）。
-            self._force_base = [self._motor_pos_now(m) for m in MOTOR_FOR_CABLE]
+            self._force_base = [int(v) for _, v in initial.motor]
             self._force_state.reset()
             self._tension_state.reset()
             self._force_trim = [0.0, 0.0, 0.0]
@@ -6556,38 +7418,29 @@ class ScopeWindow(QMainWindow):
             self._auto_stage = -1
             self._auto_kind = ""
             self._force_need_send = True   # 首拍把 base+0 发下去，先按住当前位置
-            # 正弦跟随：起环就等于重新开始一次测试（相位归零 + 新记录文件）。
-            # 必须放在这里：`_stop_closed_loop_now` 会关闭记录文件，若只在勾选时
-            # 开文件，用户"先勾再启动"就会得到一个立刻被关掉的文件。
-            # 正弦 / 自动调参：起环 = 一次新测试（相位归零 + 新记录文件）。
-            # ⚠ 2026-11-25 现场事故：只勾了「自动调参」而**没有重新点勾选**
-            # （复选框保持在上次的状态），起环时这里只判了「正弦跟随」→
-            # 整轮 98 s 没有开记录文件，日志却报"数据已保存"。
-            # 现在两个开关任一为真都开文件。
-            _auto_on = (getattr(self, "cl_auto_tune_check", None) is not None
-                        and self.cl_auto_tune_check.isChecked())
-            _sine_on = (getattr(self, "cl_tension_sine_check", None) is not None
-                        and self.cl_tension_sine_check.isChecked())
-            # 2026-11-26：混合模式的测试开关也要在这里归零/开文件，
-            # 否则「先勾选再起环」时计时基准会带着上一轮的残留。
-            _mix_auto = (getattr(self, "cl_c1_auto_check", None) is not None
-                         and self.cl_c1_auto_check.isChecked())
-            _mix_sine = (getattr(self, "cl_c1_sine_check", None) is not None
-                         and self.cl_c1_sine_check.isChecked())
-            if _mix_auto:
-                self._auto_round = 0
-            if _sine_on or _auto_on or _mix_auto or _mix_sine:
-                self._sine_t0 = None
-                self._sine_t0_pc = None
-                self._auto_t0_pc = None
-                self._auto_stage = -1
-                self._auto_kind = ""
-                self._sine_log_open()
+            # 首拍取启动位姿。增量式位置目标需要逐拍更新参考，避免重复施加同一偏移。
+            self._ff_len_ref = self._wrist_length_now()
+            self._geo_rate.reset()
+            self._diag_rate.reset()
         # 本轮闭环实际驱动的电机快照（运行中改勾选会先停闭环，见 _on_cable_enable_toggled）
         motors = self._enabled_motors()
         self._cl_motor_on = frozenset(motors)
-        self._overload_streak = 0        # 过载去抖计数每轮从零起
-        self.cl_enabled = True
+        self._cl_active_mask = initial.status.get("active_motor_mask")
+        self._generation_guard = GenerationGuard()
+        self._generation_guard.check(initial.status, initial.now)
+        self._gain_pending = False
+        self._motion_epoch = getattr(self.rx_thread, "motion_epoch", 0)
+        self._last_ticket = None
+        self._entry_ticket = None
+        self._last_tick_at = time.monotonic()
+        self._publish_limits()
+        with self._stop_lock:
+            if self._lease_blocked or self._stop_pending:
+                return
+            self._cl_stop_request = None
+            self.cl_enabled = True
+        self._position_warning = False
+        self._show_position_warning(self._capture_feedback().tension_error() is not None)
         self.cl_return_cable_combo.setEnabled(False)
         self.cl_btn.setText("■ 停止闭环")
         self.cl_btn.setStyleSheet(
@@ -6598,7 +7451,6 @@ class ScopeWindow(QMainWindow):
         self._cl_param_cache = None
         # 2026-11-19：控制环改由**独立线程**驱动（不再用 GUI 线程的 QTimer）。
         # 100 Hz；与 P4 内环、舵机总线 10 ms 周期对齐（200 Hz 被总线卡住做不到）。
-        self._cl_stop_request = None
         old = self._cl_loop
         if old is not None and old.isRunning():
             old.stop()
@@ -6606,10 +7458,10 @@ class ScopeWindow(QMainWindow):
         self._cl_loop = _ClLoopThread(self, CL_LOOP_PERIOD_S)
         # 先把参数快照生成好（GUI 线程），再放工作线程跑，避免首拍拿不到参数
         self._refresh_cl_param_cache()
-        # 启动自检：命令能力 = max_step × 频率，超过伺服能力时有饱和/振荡风险
-        self._check_cmd_authority()
+        self._cl_hz = 0.0
+        self._cl_beat = 0
+        self._cl_dt_hist = deque(maxlen=100)
         self._cl_tick_ts = None   # 首拍 dt 用默认 0.01
-        self._cl_loop.start()
         # 诊断记录（2026-11-19）：每次启动都清空 → 「一次运行 = 一份 diag CSV」。
         # 这样导出时不会把上一次运行的残留混进来。
         if self._cl_mode != "c1_position":
@@ -6617,6 +7469,23 @@ class ScopeWindow(QMainWindow):
             self._pos_diag_rows.clear()
         self._apply_run_prio()    # 跑环即降档：主图 3:1、表格/观测台 15Hz
         self._cl_tick_count = 0   # 每轮从零起（diag 抽样相位、状态行刷新都靠它）
+        self._lock_lead_settings(True)
+        for edit in self._limit_edits:
+            edit.setReadOnly(True)
+        self._start_experiment(initial)
+        if DIRECT_LOG_ON:
+            self._direct_log_open()
+            if getattr(self, "_direct_log_fp", None) is not None:
+                self._direct_log_timer.start(20)
+        # 启动检查全部通过后再开专用测试表，混合模式也必须在每次重启时重新建表。
+        if self._sine_test_selected():
+            self._sine_t0 = self._sine_t0_pc = self._auto_t0_pc = None
+            self._auto_stage = -1
+            self._auto_kind = ""
+            if self._cl_mode == "c1_position" and self.cl_c1_auto_check.isChecked():
+                self._auto_round = 0
+            self._sine_log_open()
+        self._cl_loop.start()
         if self._cl_mode == "force":
             mode = "力矩控制"
         elif self._cl_mode == "impedance":
@@ -6637,12 +7506,10 @@ class ScopeWindow(QMainWindow):
             if self._cl_mode == "position":
                 scope_note += "（缺绳纠偏不全，盯紧软限位）"
         if self._cl_mode == "position":
-            # 前馈(k_ff) + PI(kp)：等效位置增益 ≈ k_ff+kp。
-            # kp 沿用旧的"纯 P 增益"口径会偏大：只提示，不改用户的数。
             kp_now = self._cl_fval("kp", 0.3, 0.0, 5.0)
-            k_ff_now = self._cl_fval("k_ff", 0.3, 0.0, 1.0)
-            if kp_now > 0.5:
-                scope_note += (f"（等效增益≈{k_ff_now + kp_now:.2f}，偏大时先降 kp 到 0.2~0.5）")
+            k_ff_now = (self._cl_fval("k_ff", 0.3, 0.0, 1.0)
+                        if self.cl_ff_check.isChecked() else 0.0)
+            scope_note += f"，位置比例与前馈系数之和 {k_ff_now + kp_now:.2f}"
         sign_warn = "" if self._cl_mode == "c1_position" else self._sign_invariant_note()
         self._ctrl_status(f"✅ 闭环运行（{mode}{scope_note}）：改目标框实时跟踪，停止请按急停或停止闭环"
                           + (f"  ⚠ {sign_warn}" if sign_warn else ""))
@@ -6654,12 +7521,37 @@ class ScopeWindow(QMainWindow):
         # origins 落进安全日志：位置环的绝对目标 = origin + k·Δl，出问题先查这三个起点
         _log = dict(mode=self._cl_mode, motors=list(motors),
                     origins={m: self._motor_origin.get(m) for m in SERVO_TARGETS},
-                    fmin=_fmn, fmax=_fmx)
+                    fmin=_fmn, fmax=_fmx, stop_n=self._force_fmax())
+        if self._experiment is not None:
+            _log["experiment"] = self._experiment.path.name
         if sign_warn:
             _log["sign_warn"] = sign_warn
         if self._cl_mode == "position":
             _log["pos_loop"] = "pid_incr"
         self._safety("CL_START", **_log)
+        self._check_cmd_authority()
+
+    def _block_lease(self):
+        """反馈失效时禁止陈旧目标、自动使能和普通续租。人工急停仍可用。"""
+        self._lease_blocked = True
+        self.armed = self._enabling = False
+        self._direct_log_timer.stop()
+        self._direct_log_close()
+        self._want_closed_loop = self._want_goto_zero = False
+        self._pending_target = None
+        self._ramp_state.clear()
+        self._ramp_timer.stop()
+        self._enable_delay.stop()
+        self._admit_timer.stop()
+        self._zero_timer.stop()
+        self._release_plan = None
+        self.targets = dict.fromkeys(SERVO_TARGETS)
+        rx = self.rx_thread
+        if rx is not None:
+            rx.block_normal = True
+            if hasattr(rx, "drop_pending_tx"):
+                rx.drop_pending_tx()
+        self._set_arm_light()
 
     def _send_hold_now(self) -> bool:
         """把 27-29 目标**立即锁到实测位置**：一帧 0xD3 抢占下发。
@@ -6669,26 +7561,33 @@ class ScopeWindow(QMainWindow):
         这里先丢弃待发队列，再用优先通道发一帧"保持当前位"，让动作当场刹住。
         与急停的区别：急停发 0xCD（固件断力矩），这里只锁位置、力矩照旧。
         """
-        if not self.last_servo_abs_all or len(self.last_servo_abs_all) < 30:
+        if self.rx_thread is None or self._lease_blocked:
             return False
-        if self.rx_thread is None:
+        fb = self._capture_feedback()
+        if fb.motor_error(self._cl_motor_on, self._cl_active_mask):
             return False
-        base = [int(v) for v in self.last_servo_abs_all[:30]]
+        base = list(map(int, fb.abs_all[:30]))
         for m in SERVO_TARGETS:
-            v = self.channels[f"m{m}_abs"].buf.last()
-            base[m] = int(v) if v is not None and not math.isnan(v) else self._motor_pos_now(m)
+            if fb.status["active_motor_mask"] & (1 << m):
+                base[m] = int(fb.motor[m - 27][1])
         drop = getattr(self.rx_thread, "drop_pending_tx", None)
         if callable(drop):
             drop()           # 丢掉队列里尚未写出的运动指令，别让它们抢先跑
         frame = build_motor_pos_abs_cmd(base)
-        try:
-            ok = self.rx_thread.send(frame, priority=True)
-        except TypeError:    # 兼容旧实现/测试替身
-            ok = self.rx_thread.send(frame)
+        if hasattr(self.rx_thread, "send_hold"):
+            deadline = min(fb.status_at + P4_MAX_S,
+                           min(ts for m, (ts, _) in enumerate(fb.motor, 27)
+                               if fb.status["active_motor_mask"] & (1 << m)) + POSE_MAX_S)
+            ok = self.rx_thread.send_hold(frame, deadline)
+        else:
+            try:
+                ok = self.rx_thread.send(frame, priority=True)
+            except TypeError:
+                ok = self.rx_thread.send(frame)
         if ok:
             for m in SERVO_TARGETS:
                 self.targets[m] = base[m]
-            self._safety("CL_HOLD", targets={m: base[m] for m in SERVO_TARGETS})
+            self._ui_call(self._safety, "CL_HOLD", targets={m: base[m] for m in SERVO_TARGETS})
         return bool(ok)
 
     def _stop_closed_loop_now(self, reason: str, *, hold: bool = True,
@@ -6703,20 +7602,45 @@ class ScopeWindow(QMainWindow):
         用户主动路径（手动停止/急停/切模式/勾选变更/断开/紧绳回滚）传
         popup=False——操作者已知原因，不再打扰；回滚有自己的专属弹窗。
         """
-        self._cl_stop_request = reason or "停止"
-        self._sine_log_close()               # 停环就把正弦记录收口（2026-11-24）
+        with self._stop_lock:
+            pending = self._pending_hold
+            self._pending_hold = None
+            if hold and pending is not None:
+                reason, queued = pending
+            else:
+                queued = None
+                self._invalidate_motion()
+            self._cl_stop_request = reason or "停止"
         # 2026-11-26：停环后目标曲线回到「界面框的值」，不再用上一拍的命令值
         self._c1_cmd_tgt = None
+        self._pose_command = None
         loop = self._cl_loop
-        self._cl_loop = None
         if loop is not None:
             loop.stop()
+        if hold and self.cl_enabled and not self._lease_blocked:
+            if not (self._send_hold_now() if queued is None else queued):
+                self._block_lease()
+                reason += "；无法确认当前位置，已停止续租，P4 保持未确认"
+        if loop is not None:
             if not loop.wait(500):
-                self._ctrl_status("控制线程未在 0.5s 内退出（会自行停止）",
-                                  log=False)
+                self._ctrl_status("控制线程尚未退出，禁止重新启动", log=False)
+            else:
+                self._cl_loop = None
+        self._finish_experiment(reason)
+        self._direct_log_timer.stop()
+        self._direct_log_close()
         self._cl_timer.stop()
-        if hold and self.cl_enabled:
-            self._send_hold_now()            # 先刹住，再做 UI/落盘记账
+        self._imp_rate.reset()
+        self._lock_lead_settings(False)
+        for edit in self._limit_edits:
+            edit.setReadOnly(False)
+        self._imp_auto_on = False
+        self._last_ticket = None
+        fp = getattr(self, "_imp_log_fp", None)
+        if fp is not None:
+            fp.close()
+            self._imp_log_fp = None
+        self._sine_log_close()
         was_sweep = self.sweep_check.isChecked()
         self.sweep_check.setChecked(False)   # 停闭环同时停扫掠
         if was_sweep and self._cl_mode == "position":
@@ -6738,8 +7662,8 @@ class ScopeWindow(QMainWindow):
         # 停止弹窗的复查行会自相矛盾——R2 自查 Finding A）。
         was_tighten = self._tighten_cl_active and popup
         self._tighten_cl_active = False
-        self._overload_streak = 0        # 停环清去抖计数
         self.cl_enabled = False
+        self._show_position_warning(False)
         self.cl_return_cable_combo.setEnabled(True)
         self._apply_run_prio()       # 停环恢复全速（主图 33FPS、表格 30Hz、观测台 20Hz）
         self._want_closed_loop = False
@@ -6755,17 +7679,37 @@ class ScopeWindow(QMainWindow):
 
     def _stop_closed_loop(self, reason: str, *, hold: bool = True,
                           popup: bool = True) -> None:
-        """停环入口（跨线程安全）。
-
-        从工作线程调用时：只置 `_cl_stop_request`（工作线程下一拍自己退出循环），
-        真正的 UI/落盘/弹窗投递到 GUI 线程执行（`_stop_closed_loop_now`）。
-        从 GUI 线程调用时：当场执行，行为与旧版逐位一致。
-        """
+        """工作线程先处理安全帧，界面只负责收尾，不能再次取消已经入队的保持。"""
         if self._in_gui_thread():
             self._stop_closed_loop_now(reason, hold=hold, popup=popup)
             return
-        self._cl_stop_request = reason
-        self._ui_call(self._stop_closed_loop_now, reason, hold=hold, popup=popup)
+        with self._stop_lock:
+            if self._cl_stop_request is not None or not self.cl_enabled:
+                return
+            self._cl_stop_request = reason or "停止"
+            self._invalidate_motion()
+            if hold:
+                try:
+                    queued = self._send_hold_now()
+                except Exception:
+                    queued = False
+                self._pending_hold = (reason, queued)
+                if not queued and self.rx_thread is not None:
+                    self.rx_thread.block_normal = True
+                    if hasattr(self.rx_thread, "drop_pending_tx"):
+                        self.rx_thread.drop_pending_tx()
+            recording = self._experiment
+            if recording is not None:
+                recording.event("STOP_REQUEST", dict(reason=reason, hold=hold))
+            self._ui_call(self._finish_worker_stop, self._cl_loop, reason, hold, popup)
+
+    def _finish_worker_stop(self, loop, reason, hold, popup):
+        if loop is self._cl_loop and self.cl_enabled and not self._stop_pending:
+            self._stop_closed_loop_now(reason, hold=hold, popup=popup)
+
+    def _invalidate_motion(self):
+        if self.rx_thread is not None and hasattr(self.rx_thread, "cancel_motion"):
+            self.rx_thread.cancel_motion()
 
     def _notify_cl_stop(self, reason: str) -> None:
         """一键紧绳会话的故障停环弹窗（复用 RejectDialog，动词=已停止）。
@@ -6826,6 +7770,10 @@ class ScopeWindow(QMainWindow):
             except AttributeError:
                 pass
 
+    def _axis_selection_changed(self, _checked):
+        if getattr(self, "cl_enabled", False):
+            self._refresh_cl_param_cache()
+
     def _apply_cl_mode_visibility(self) -> None:
         """分模式显示切换。力控三模式隐藏角度目标/参数/标定/手填行，
         各自显示专属参数行 + 共用 trim方向/限幅/fmin 行。
@@ -6838,6 +7786,7 @@ class ScopeWindow(QMainWindow):
         目标角，`_cl_fval("roll_tgt")` 只能读到看不见的旧值：
         现象就是"点了启动，腕完全没反应"（因为 q* 恰好≈当前角 → τ*=0）。
         """
+        self._publish_limits()
         force = self._cl_mode in ("force", "tension", "tight", "impedance")
         c1_position = self._cl_mode == "c1_position"
         # 目标角行：张力/张紧/力矩不需要（目标就是 f_d / t / τ），阻抗需要。
@@ -6860,10 +7809,12 @@ class ScopeWindow(QMainWindow):
             imp_row.setVisible(self._cl_mode == "impedance")
         self._cl_tension_row_w.setVisible(self._cl_mode == "tension")
         self._cl_c1_position_row_w.setVisible(c1_position)
-        self.cl_roll_check.setVisible(not c1_position)
-        self.cl_pitch_check.setVisible(not c1_position)
+        show_axes = self._cl_mode in ("position", "force", "impedance")
+        self.cl_roll_check.setVisible(show_axes)
+        self.cl_pitch_check.setVisible(show_axes)
         self._cl_tight_row_w.setVisible(self._cl_mode == "tight")
         self._cl_force_common_row_w.setVisible(force)
+        self._lock_lead_settings(self.cl_enabled)
         self._cl_bound_row_w.setVisible(force)
         # 2026-11-26：fmin/fmax 单独一行，**位置模式也显示** —— 位置模式每拍跑
         # `_tension_guard`，过载停环阈值就是它们，之前藏在只有力控可见的边界行里。
@@ -6898,107 +7849,98 @@ class ScopeWindow(QMainWindow):
         """状态行/日志里的位置环结构名（唯一结构，保留方法供调用点不变）。"""
         return self.POS_LOOP_NAME
 
-    def _force_geo(self, roll, pitch):
-        """当前位姿的 (wrist_eval, n̂)，带 0.1° 网格缓存（三力控模式共用）。
-
-        角度加 δ（与张力守卫/τ 观测同一条 θ_model 链）。R 无效或**该位姿无全正
-        零空间**时返回 None。
-
-        2026-11-23 **改为"用真实位姿、不钳制"**：
-          以前把角度钳进 `clamp_force_closure` 的可行域再算模型（为了不报
-          "无可行预紧区间"）。但钳制等于**拿另一个姿态的 R/n̂ 去算真实机器**，
-          现场后果是"某根绳被单独收到 f_max 还在收"（roll 实测 −18.2° 被钳到
-          −15°，模型力矩与实际几何不对应）。
-          现在如实返回：位姿真在可行域外就返回 None，调用方明确报"该位姿力封闭
-          失败"，让操作者把腕摆回来 —— 而不是拿错模型继续控。
-        """
-        dr, dp = (self.wrist_calib.zero_offset_deg
-                  if self.wrist_calib is not None else (0.0, 0.0))
-        # UI/硬件角 → 模型角（2026-11-19，同位置环）：roll 方向与模型相反。
-        rm = MODEL_AXIS_SIGN[0] * roll
-        rr = math.radians(rm + dr)
-        pr = math.radians(pitch_model_deg(pitch) + dp)
-        self._pose_clamp_delta = (0.0, 0.0)
-        key = (round(math.degrees(rr), 1), round(math.degrees(pr), 1))
-        now = time.monotonic()
+    def _force_geometry(self, roll, pitch):
+        """按真实模型角计算。位置模式目标范围不参与力封闭判断，仍执行关节硬边界。"""
+        dr, dp = self.wrist_calib.zero_offset_deg if self.wrist_calib else (0., 0.)
+        r, p = MODEL_AXIS_SIGN[0] * roll + dr, pitch_model_deg(pitch) + dp
+        key = (roll, pitch, r, p)
         cached = getattr(self, "_force_geo_cache", None)
-        if (cached is not None and cached[0] == key
-                and now - cached[2] < 1.0):
-            return cached[1]
+        if cached is not None and cached[0] == key:
+            return cached[1], None
+        if not all(map(math.isfinite, key)):
+            return None, "位姿或标定零偏非有限值"
+        pose = f"Roll={roll:+.4f}° Pitch={pitch:+.4f}°，模型角 {r:+.4f}°/{p:+.4f}°"
+        if abs(roll) > 60. or not -40. <= pitch <= 60.:
+            return None, f"关节行程越界（Roll ±60°，Pitch −40°…60°），{pose}"
+        rr, pr = math.radians(r), math.radians(p)
         out = wrist_eval(rr, pr)
         if not out.math_valid:
+            return None, f"几何模型无效，{pose}"
+        null = positive_null_direction(rr, pr, out_model=out)
+        if null is None:
+            return None, f"力封闭失败，无全正预紧方向，{pose}"
+        nmin = min(null)
+        if nmin < FORCE_NULL_MIN_SHARE:
+            return None, (f"力封闭病态，C{null.index(nmin)+1} 预紧份额 "
+                          f"{nmin:.4f} < {FORCE_NULL_MIN_SHARE:g}，{pose}")
+        pair = (out, null)
+        self._force_geo_cache = key, pair
+        return pair, None
+
+    def _force_geo(self, roll, pitch):
+        return self._force_geometry(roll, pitch)[0]
+
+    def _wrist_length_now(self):
+        """当前实测位姿的三缆**总绳长** [m]，给绳长前馈用。
+
+        `wrist_eval` 把总长记在 `s_m[ROLL]`、`s_m[PITCH]` 恒为 0（V4 约定），
+        所以两行相加才是总长 —— 只读 `s_m[PITCH]` 会静默拿到 0。
+
+        取不到位姿 / 模型无效 → None（调用方据此关闭前馈，不停环：
+        前馈只是加速项，缺了它力控仍按 PI 正常跑）。
+        """
+        pose = self._wrist_pose_now()
+        if pose is None:
             return None
-        pair = (out, positive_null_direction(rr, pr, out_model=out))
-        self._force_geo_cache = (key, pair, now)
-        return pair
+        geo = self._force_geo(*pose)
+        if geo is None:
+            return None
+        out = geo[0]
+        if not out.math_valid:
+            return None
+        return [out.s_m[0][i] + out.s_m[1][i] for i in range(3)]
 
-    def _warn_pose_clamped(self, r_raw, p_raw, r_clip, p_clip) -> None:
-        """位姿越出力封闭可行域时的 1 s 节流提示（只提示，不改控制目标）。"""
-        now = time.monotonic()
-        if now - getattr(self, "_pose_clamp_last", 0.0) < 1.0:
-            return
-        self._pose_clamp_last = now
-        self._ctrl_status(
-            f"⚠ 位姿越出力封闭域：模型按最近可行姿态计算"
-            f"（roll {math.degrees(r_raw):+.1f}→{math.degrees(r_clip):+.1f}°, "
-            f"pitch {math.degrees(p_raw):+.1f}→{math.degrees(p_clip):+.1f}°）",
-            log=False)
-        self._safety("FORCE_POSE_CLAMPED",
-                     roll_raw=round(math.degrees(r_raw), 2),
-                     pitch_raw=round(math.degrees(p_raw), 2),
-                     roll_clip=round(math.degrees(r_clip), 2),
-                     pitch_clip=round(math.degrees(p_clip), 2))
+    def _tension_limits(self):
+        """GUI 解析一次，控制线程每拍使用不可变快照，张力线程另读最新发布值。"""
+        if not self._in_gui_thread():
+            return self._snapshot().get("__limits", self._published_limits)
+        guard = self._tension_guard_saved["f_min"].strip()
+        stop = self.cl_edits["fmax_f"].text().strip()
+        try:
+            if self._cl_mode == "c1_position":
+                edits = self._c1_position_edits
+                return TensionLimits.parse(edits["c1_pos_min_n"].text(),
+                                           edits["c1_pos_work_n"].text(),
+                                           edits["c1_pos_max_n"].text(),
+                                           global_stop=stop, guard_min=guard)
+            return TensionLimits.parse(self.cl_edits["f_min"].text().strip(),
+                                       self.cl_edits["f_work"].text(), stop, guard_min=guard)
+        except ValueError:
+            return None
 
-    def _force_fmax(self) -> float:
-        """f_max 唯一来源=有效阈值（_effective_flimits）。"""
-        fmin, fmax, _ok = self._effective_flimits()
-        return fmax
+    def _publish_limits(self):
+        limits = self._tension_limits()
+        if limits is not None:
+            self._published_limits = limits
+        hybrid = self._cl_mode == "c1_position"
+        work = self._c1_position_edits["c1_pos_work_n"] if hybrid else self.cl_edits["f_work"]
+        work.setPlaceholderText(f"自动 {limits.working:g}" if limits else "检查上限")
+        if hybrid:
+            self._hybrid_limit_note.setText(
+                f"三缆生效值  张力上限 {limits.working:g} N   直停上限 {limits.stop:g} N"
+                if limits else "请检查张力上下限和通用直停值")
+        if self.tension_fmax_edit is not None:
+            self.tension_fmax_edit.setText(f"{limits.stop:g}" if limits else "非法")
 
     def _effective_flimits(self):
-        """有效 f 界（PLAN v8.2 D5 / v8.3）：显示/TDA/守卫三路单源。
+        """分配、目标、可行性和启动检查只用工作范围。"""
+        limits = self._tension_limits()
+        return (limits.minimum, limits.working, True) if limits else (0., 0., False)
 
-        fmin_eff = max(边界行 fmin, 守卫框 fmin, 0)——负值一律视 0（禁用
-        下界；布局存档 −5000 的用户意图即禁用）；守卫框空=不贡献。
-        fmax_eff = min(边界行 fmax_f 默认 30, 守卫框 fmax 或 +∞)。
-        返回 (fmin_eff, fmax_eff, valid)；fmax≤fmin → invalid（力控拒启/
-        徽章"阈值非法"）。守卫框接入后：位置模式在守卫框留空时也有过载
-        停环（边界行兜底）。"""
-        bmin = self._cl_fval("f_min", 0.0, 0.0, 200.0)
-        bmax = self._cl_fval("fmax_f", 30.0, 1.0, 200.0)
-        gmin = 0.0
-        gmax = math.inf
-        ge = getattr(self, "tension_fmin_edit", None)
-        xe = getattr(self, "tension_fmax_edit", None)
-
-        def _guard_txt(widget, key: str) -> str:
-            """守卫框文本：窗口开着读控件，关掉后回落到持久镜像。
-
-            2026-11-03 BUG：关掉观测台后控件引用被置空，守卫框阈值整段失效——
-            fmax 从用户设的 8N 一路回到边界行默认 30N，过载保护被悄悄放宽
-            （一键紧绳/力控/位置模式守卫共用这条单源）。镜像
-            _tension_guard_saved 由 textChanged 实时写入、随布局落盘，正好补上。
-            """
-            if widget is not None and self._in_gui_thread():
-                txt = widget.text().strip()
-                if txt:
-                    return txt
-            return (self._tension_guard_saved.get(key) or "").strip()
-
-        try:
-            gmin_txt = _guard_txt(ge, "f_min")
-            if gmin_txt:
-                gmin = max(0.0, float(gmin_txt))
-        except ValueError:
-            pass
-        try:
-            gmax_txt = _guard_txt(xe, "f_max")
-            if gmax_txt:
-                gmax = float(gmax_txt)
-        except ValueError:
-            pass
-        fmin_eff = max(bmin, gmin, 0.0)
-        fmax_eff = min(bmax, gmax)
-        return fmin_eff, fmax_eff, fmax_eff > fmin_eff
+    def _force_fmax(self):
+        """控制律中的样本保护值，不能拿工作上限判断实测过载。"""
+        limits = self._tension_limits()
+        return limits.stop if limits else 0.
 
     def _t_bound_note(self) -> str:
         """张紧 t 越界预警（t_min/t_max 留空=0 不启用；只提示不停环——
@@ -7023,11 +7965,8 @@ class ScopeWindow(QMainWindow):
 
     def _cl_text(self, key: str, default: str = "") -> str:
         """读参数框文本（跨线程安全）：工作线程读 GUI 快照，GUI 线程读控件。"""
-        snap = getattr(self, "_cl_snap", None)
-        if snap is not None and not self._in_gui_thread():
-            v = snap.get(key)
-            if v is not None:
-                return v
+        if not self._in_gui_thread():
+            return self._snapshot().get(key, default)
         w = self.cl_edits.get(key)
         return w.text() if w is not None else default
 
@@ -7064,14 +8003,41 @@ class ScopeWindow(QMainWindow):
 
         2026-11-23 起不再做"按轴钳制"（那是矩形近似，双轴会高估）；
         这里只用来**显示**"这台机器现在最多能出多少"：
-        `cap(r±a/b p±c/d)`（本机 (0,0) 位姿约 `r±0.43/0.55 p±0.50/1.44`）。
+        `cap(r±a/b p±c/d)`。数值随几何版本变，**别把哪个具体的数写进代码注释**：
+        V4 几何 θ=0、f∈[0.5,30] 时约 `r +0.40/−0.36、p +2.45/−0.53` N·m
+        （1.0 几何是 `r ±0.43/0.55、p +0.50/−1.44`，方向强弱正好反过来）。
+        要看当前值，直接读状态行或跑 docs/公式总表 里的重算脚本。
         """
         caps = []
         for d in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
-            m = capacity_closed_form(r_m, nd, d[0], d[1],
+            m = capacity_closed_form(r_m, nd, *ui_to_model_torque(*d),
                                      t_floor, f_min, f_max)
             caps.append(m if m is not None and math.isfinite(m) else 0.0)
         return (f"cap(r±{caps[0]:.2f}/{caps[1]:.2f} p±{caps[2]:.2f}/{caps[3]:.2f})N·m")
+
+    def _torque_axes(self):
+        return (self._cl_flag("__roll_on", self.cl_roll_check),
+                self._cl_flag("__pitch_on", self.cl_pitch_check))
+
+    def _force_ff_gain(self):
+        return self._cl_fval("ff_len", 0., 0., 1.)
+
+    def _lock_lead_settings(self, locked):
+        self._lead_row.setVisible(self._cl_mode in ("force", "impedance"))
+        self.cl_lead_check.setEnabled(not locked)
+        self._lead_fields.setEnabled(not locked)
+        self.cl_edits["ff_len"].setEnabled(not locked)
+
+    @staticmethod
+    def _parse_lead_model(values):
+        if not values.get("__lead") or not float(values.get("ff_len", "").strip() or 0):
+            return None
+        model = LeadModel(float(values["ff_response"]), float(values["ff_speed"]),
+                          float(values["ff_reserve"]) / 100)
+        if (model.speed_cps > SERVO_MAX_COUNTS_PER_S or model.gain_s < 0.01
+                or model.speed_cps / model.gain_s < 1):
+            raise ValueError("响应模型超界")
+        return model
 
     def _force_params_v2(self, roll, pitch):
         """读力控 UI + 动态 R(q) → WristForceV2Params | None（力矩模式）。"""
@@ -7088,6 +8054,11 @@ class ScopeWindow(QMainWindow):
         else:
             tau_r = self._cl_fval("tau_roll", 0.0, -100.0, 100.0)
             tau_p = self._cl_fval("tau_pitch", 0.0, -100.0, 100.0)
+        roll_on, pitch_on = self._torque_axes()
+        if not roll_on:
+            tau_r = 0.0
+        if not pitch_on:
+            tau_p = 0.0
         if r_max > 0.0:
             tau_r = max(-r_max, min(r_max, tau_r))
         if p_max > 0.0:
@@ -7115,7 +8086,7 @@ class ScopeWindow(QMainWindow):
                 max_trim=mt,
                 f_max=self._force_fmax(),
                 f_min=self._effective_flimits()[0],
-                deadband=0.01,
+                deadband=0.0,  # 兼容字段，力矩内环使用连续误差
                 r_m=out.r_m, null_dir=nd,
                 max_step=self._cl_fval("max_step_f", 20.0, 0.1, 2000.0),
                 # 2026-11-20：以前力矩模式**漏接**积分钳制（law 里传的是
@@ -7127,6 +8098,15 @@ class ScopeWindow(QMainWindow):
                 max_step3=self._cl_fval3("max_step_f", 20.0, 0.1, 2000.0),
                 i_term_lim3=self._cl_fval3(
                     "i_term_lim", float(self._tension_i_term_lim(mt)), 0.0, 1e6),
+                # 换向清积分门槛 [N]，0 = 关闭（2026-12-09）
+                reverse_reset_n=self._cl_fval("reverse_reset_n", 0.0, 0.0, 10.0),
+                # 绳长前馈（2026-12-13）：位姿变化 → 绳长变化 → counts，直接补到步长上。
+                # 系数框填 0（默认）= 关闭，行为与旧版逐位一致。
+                ff_length=tuple(a + b for a, b in zip(*out.s_m)),
+                ff_length_ref=getattr(self, "_ff_len_ref", None),
+                k_ff=(self.wrist_calib.k_counts_per_m
+                      if self.wrist_calib is not None else None),
+                ff_gain=self._force_ff_gain(),
                 )
         except (ValueError, KeyError):
             return None
@@ -7134,8 +8114,7 @@ class ScopeWindow(QMainWindow):
     def _tension_i_term_lim(self, max_trim: float) -> float:
         """积分累积上限 [counts]，三个力控模式共用，**界面上可调**。
 
-        2026-11-20 用户定案：积分允许一直累积（不再靠"饱和闸门"冻结），
-        只用一个累积上限封顶；该上限放到界面「积分上限」框，可随时改。
+        输出贡献和状态均受该值约束，另外执行条件积分。
           · 贡献上限 = 本值（counts）
           · 状态上限 = 本值 / Ki（N·s）—— 由 `_incr_step` 自动换算
           · 填 0 = 关闭积分（`lim_state=0` ⟹ 状态恒 0 ⟹ 纯 P）
@@ -7160,15 +8139,21 @@ class ScopeWindow(QMainWindow):
             if (kp3 is None or ki3 is None or ms3 is None or itl3 is None):
                 return None
             return WristTensionParams(
-                f_target=(self._cl_fval("f1_tgt", 2.0, 0.0, 50.0),
-                          self._cl_fval("f2_tgt", 2.0, 0.0, 50.0),
-                          self._cl_fval("f3_tgt", 2.0, 0.0, 50.0)),
+                f_target=tuple(min(self._effective_flimits()[1],
+                                   self._cl_fval(f"f{i}_tgt", 2.0, 0.0, 50.0))
+                               for i in (1, 2, 3)),
                 kp=kp3[0], ki=ki3[0], max_step=ms3[0], i_term_lim=itl3[0],
                 trim_sign=self._force_trim_sign(),
                 max_trim=mt,
                 f_max=self._force_fmax(),
                 deadband=0.05,
-                kp3=kp3, ki3=ki3, max_step3=ms3, i_term_lim3=itl3,)
+                kp3=kp3, ki3=ki3, max_step3=ms3, i_term_lim3=itl3,
+                reverse_reset_n=self._cl_fval("reverse_reset_n", 0.0, 0.0, 10.0),
+                # 放绳方向增益：留空 = None（与收绳相同）
+                kp3_neg=self._cl_fval3_opt("kp_neg", 0.0, 10000.0),
+                ki3_neg=self._cl_fval3_opt("ki_neg", 0.0, 10000.0),
+                ff_gain=self._cl_fval("ff_gain", 0.0, 0.0, 1000.0),
+            )
         except (ValueError, KeyError):
             return None
 
@@ -7299,6 +8284,11 @@ class ScopeWindow(QMainWindow):
             self._imp_auto_t0 = time.perf_counter()
             self._imp_auto_rows = 0
             self._imp_log_open()
+            self._imp_auto_axes = self._torque_axes()
+        if (self._imp_log_fp is None or not any(self._imp_auto_axes)
+                or self._imp_auto_axes != self._torque_axes()):
+            self._stop_closed_loop("阻抗调参记录不可用、未选参与轴或参与轴已变更")
+            return None
         t = time.perf_counter() - self._imp_auto_t0
         idx, name, kind, axis, tgt, local = _it.command_at(t)
         # 档切换：写一行分隔日志
@@ -7307,8 +8297,6 @@ class ScopeWindow(QMainWindow):
             self._autotune_log(f"🤖 阻抗调参 档{idx} {name}（目标 {tgt:+.1f}°）")
         roll_tgt = tgt if axis == _it.ROLL else 0.0
         pitch_tgt = tgt if axis == _it.PITCH else 0.0
-        # CSV：每拍记一行（10 ms）
-        self._imp_log_row(roll_tgt, pitch_tgt)
         if t >= _it.total_seconds():
             self._imp_auto_finish()
             return None
@@ -7333,18 +8321,19 @@ class ScopeWindow(QMainWindow):
                    self._cl_fval("d_pitch", 0.0, 0.0, 100.0)))
             self._imp_log_fp.write(
                 "t_s,stage,roll_tgt,pitch_tgt,roll_deg,pitch_deg,"
-                "tau_roll,tau_pitch,alpha,trim1,trim2,trim3\n")
+                "tau_roll,tau_pitch,alpha,trim1,trim2,trim3,request_r,request_p,allocated_r,allocated_p,alpha_cap\n")
         except OSError:
             self._imp_log_fp = None
             self._imp_log_path = None
 
-    def _imp_log_row(self, roll_tgt: float, pitch_tgt: float) -> None:
+    def _imp_log_row(self, roll_tgt: float, pitch_tgt: float, tau) -> None:
         fp = getattr(self, "_imp_log_fp", None)
         if fp is None:
             return
         try:
-            tau = self._imp_tau or (0.0, 0.0)
-            fp.write("%.3f,%d,%.3f,%.3f,%.3f,%.3f,%.4f,%.4f,%.3f,%.0f,%.0f,%.0f\n"
+            if tau is None:
+                return
+            fp.write("%.4f,%d,%.3f,%.3f,%.3f,%.3f,%.5f,%.5f,%.4f,%.0f,%.0f,%.0f,%.5f,%.5f,%.5f,%.5f,%.4f\n"
                      % (time.perf_counter() - self._imp_auto_t0,
                         getattr(self, "_imp_auto_stage", 0),
                         roll_tgt, pitch_tgt,
@@ -7353,9 +8342,10 @@ class ScopeWindow(QMainWindow):
                         tau[0], tau[1],
                         getattr(self, "_imp_alpha", 1.0),
                         self._force_trim[0], self._force_trim[1],
-                        self._force_trim[2]))
+                        self._force_trim[2], *self._imp_tau, *self._allocated_tau,
+                        self._cl_fval("alpha_cap", 1.0, .05, 1.0)))
         except (OSError, TypeError, IndexError):
-            pass
+            self._stop_closed_loop("阻抗记录写入失败，停止自动调参")
 
     def _imp_auto_finish(self) -> None:
         """一轮结束：关文件 → 算指标 → 改 K/D → 应用 → 下一轮或收敛。"""
@@ -7378,17 +8368,29 @@ class ScopeWindow(QMainWindow):
             m = _it.metrics(data, k_r, k_p) if data else []
         except (OSError, ValueError):
             m = []
-        if m and auto_apply:
+        expected = {i for i, (_, kind, axis, _) in enumerate(_it.stages())
+                    if kind == _it.KIND_STEP and self._imp_auto_axes[axis]}
+        completed = {row["stage"] for row in m
+                     if any(entry["axis"] == row["axis"] and "tau_ss" in entry
+                            for entry in row["axes"])}
+        if not expected or not expected.issubset(completed):
+            self._stop_closed_loop("阻抗调参数据不完整，保留原增益")
+            return
+        if auto_apply:
             cur = {"k": [k_r, k_p],
                    "d": [self._cl_fval("d_roll", 0.0, 0.0, 100.0),
                          self._cl_fval("d_pitch", 0.0, 0.0, 100.0)],
                    "tau_ff": [self._cl_fval("tau_ff_r", 0.0, -10.0, 10.0),
                               self._cl_fval("tau_ff_p", 0.0, -10.0, 10.0)]}
-            new, notes, conv = _it.tune(m, cur, max_rounds_hit=(rnd >= rounds))
-            for n in notes:
-                self._autotune_log("🤖 " + n)
+            new, notes, conv = _it.tune(m, cur, max_rounds_hit=(rnd >= rounds),
+                                        enabled=self._imp_auto_axes)
+            for i, on in enumerate(self._imp_auto_axes):
+                if not on:
+                    new["k"][i], new["d"][i] = cur["k"][i], cur["d"][i]
+                elif i < len(notes):
+                    self._autotune_log("🤖 " + notes[i])
             if rnd < rounds and not conv:
-                self._autotune_apply_imp(new)
+                self._queue_gains(self._autotune_apply_imp, new)
                 self._imp_auto_t0 = None
                 self._imp_auto_stage = -1
                 self._autotune_log(f"🔁 阻抗调参进入第 {rnd + 1}/{rounds} 轮")
@@ -7404,11 +8406,16 @@ class ScopeWindow(QMainWindow):
             self.cl_edits[key].setText(_it.fmt([val]))
 
     def _cl_tick_impedance(self, roll: float, pitch: float) -> None:
-        """100Hz 阻抗外环：q*−q → τ* → 复用②（分配+张力内环）。
+        """100Hz 阻抗外环：q*−q → τ* → 复用 `_cl_tick_force`（分配 + 张力内环）。
 
         外环只做"位置→力矩"，其余全部沿用 `_cl_tick_force`：
-        能力钳制 → `allocate_torque_priority` → 三缆张力 PI → trim。
-        所以这里先把 τ* 存到 `self._imp_tau`，再由 `_force_params_v2` 取用。
+        `allocation_step`（α 内生、t 反解）→ 三缆张力 PI → trim。
+        所以这里只把 τ* 存到 `self._imp_tau`，再由 `_force_params_v2` 取用。
+
+        ⚠ 不是 `allocate_torque_priority`（那个契约是"要么全额、要么 None"，
+        只用在对能力要求严格的场景）；生产路径统一走 `allocation_step`。
+
+        外环始终使用 UI 坐标，在分配入口一次性换到模型坐标。
         """
         ip = self._impedance_params(roll, pitch)
         if ip is None:
@@ -7424,11 +8431,11 @@ class ScopeWindow(QMainWindow):
                 return
             roll_tgt, pitch_tgt = _r
             self._imp_roll_now, self._imp_pitch_now = roll, pitch
-        # 2026-11-25：**D 项原料** —— 编码器只给角度，这里差分出一阶低通后的
-        # 角速度（`RateFilter`）。`wrist_impedance_torque` 的入参约定是
-        # `q̇* − q̇`，目标速率恒 0 ⇒ 传 `−ω`；于是 D 项出来是"反抗运动"，
-        # 且**目标角阶跃不会产生微分 kick**（D 作用在测量上）。
-        w_roll, w_pitch = self._imp_rate.update(roll, pitch, time.perf_counter())
+        # 刚度使用滤波角，阻尼用原始磁编新帧差分。速度滤波器自行处理折返与重复帧。
+        fb = self._tick.feedback
+        r, p = fb.encoder
+        w_roll, w_pitch = self._imp_rate.update(
+            self._axis_deg(16, r[1]), self._axis_deg(17, p[1]), min(r[0], p[0]))
         d_roll, d_pitch = -w_roll, -w_pitch
         self._imp_omega = (w_roll, w_pitch)
         # D 项这一拍实际贡献的力矩（deadband 对 D 无影响），供状态行拆分显示
@@ -7440,15 +8447,13 @@ class ScopeWindow(QMainWindow):
         if fl & IMP_NO_TARGET:
             self._stop_closed_loop("阻抗控制：位置/目标含非有限值")
             return
-        # 2026-11-23：阻抗外环的 roll 输出取反（台架实测方向反）。
-        # 弹簧项 K·e、阻尼项 D·ė、前馈 τ_ff_r 一起翻——整条 roll 轴一个符号。
-        # 后续 TDA 还会做一次 `τ_model = s_r·τ_ui`（s_r=−1），叠加后本项不再翻转，
-        # 等价于"阻抗外环按模型系输出"。pitch 保持 UI 口径，不动。
-        tau_r = IMPEDANCE_ROLL_SIGN * tau_r
-        self._imp_tau = (tau_r, tau_p)
+        enabled = self._torque_axes()
+        self._imp_tau = tuple(v if on else 0.0 for v, on in zip((tau_r, tau_p), enabled))
         self._imp_flags = fl
-        # τ_ff 目前只存不用；跟着同一个符号存，避免以后显示时和 τ* 对不上。
-        self._imp_ff = (IMPEDANCE_ROLL_SIGN * ip.tau_ff[0], ip.tau_ff[1])
+        self._imp_d_tau = tuple(v if on else 0.0 for v, on in zip(self._imp_d_tau, enabled))
+        self._imp_ff = tuple(v if on else 0.0 for v, on in zip(ip.tau_ff, enabled))
+        self._imp_targets = roll_tgt, pitch_tgt
+        self._pose_command = (fb.now, roll_tgt, pitch_tgt, None)
         self._cl_tick_force(roll, pitch)
 
     def _cl_tick_force(self, roll: float, pitch: float) -> None:
@@ -7467,47 +8472,24 @@ class ScopeWindow(QMainWindow):
             docs/系统数学推导_20261123.md）。
           · 由 `R·P⁻¹ = [I₂ 0]`：只要 `f → f_d`，`τ → ατ*` 自动成立。
 
-        不是论文 §7 的 `P⁻ᵀ` 关节空间解耦律；`R·Rᵀ` 的动态耦合仍在
-        （本机相关系数仅 3.2%，见 docs/系统数学推导_20261123.md §3）。
+        不是论文 §7 的 `P⁻ᵀ` 关节空间解耦律；`R·Rᵀ` 的动态耦合仍在。
+
+        ⚠ 旧注释写"本机相关系数仅 3.2%"并指向 docs/系统数学推导 §3 —— 那个数字
+        在文档里**查不到原始测量**（`论文R2_对比复核_20261204.md` 已标为待重测），
+        且是 1.0 几何的口径。**V4 下未测过，别引用它当结论。**
+
+        参数默认：`k_pτ` 恒为 0（只有积分），`k_iτ` = 界面「τ修正」默认 0（关闭）。
         """
         p = self._force_params_v2(roll, pitch)
         if p is None:
-            # `_force_geo` 现在用真实位姿（不钳制）：返回 None 就是**该位姿真的
-            # 没有全正零空间**，拿不到 n̂ 就无法做 2 轴力矩分配。
-            self._stop_closed_loop(
-                f"力控：该位姿力封闭失败（无全正零空间） roll={roll:+.1f}° "
-                f"pitch={pitch:+.1f}° → 把腕摆回可行域 "
-                f"roll {FORCE_CLOSURE_ENVELOPE_ROLL_DEG[0]:g}…"
-                f"{FORCE_CLOSURE_ENVELOPE_ROLL_DEG[1]:g}°、"
-                f"pitch {FORCE_CLOSURE_ENVELOPE_PITCH_DEG[0]:g}…"
-                f"{FORCE_CLOSURE_ENVELOPE_PITCH_DEG[1]:g}°")
+            issue = self._force_geometry(roll, pitch)[1]
+            self._stop_closed_loop("力控：" + (issue or "力矩分配参数非法"))
             return
-        # 2026-12-02：与 `wrist_model.RANGE_DEG` 同步放宽（原 ±30 / −30~+50）。
-        # 这是**最后一道兜底**（比工程可用域再外扩一圈），不是几何边界：
-        # 真正的力封闭数学边界是 roll ±120°、pitch −42.5~+88°，但
-        # pitch 负向 −40° 以下能力趋零（0.02 N·m），继续控只会内环饱和。
-        if abs(roll) > 60.0 or pitch < -40.0 or pitch > 60.0:
-            self._stop_closed_loop(
-                f"力控：关节越界 ROLL{roll:+.1f}° PITCH{pitch:+.1f}°")
-            return
-        # 力封闭**病态**判定（2026-11-23）：某根缆的零空间份额趋近 0 时，它几乎
-        # 无法承载预紧 → 分配无解，或者它"永远收不满"（现场:一直收绳）。
-        # 放在分配**之前**：否则先被分配层的"预紧下限冲突"挡住，报错会指错方向。
-        nmin = min(p.null_dir) if p.null_dir else 1.0
-        if nmin < FORCE_NULL_MIN_SHARE:
-            i = list(p.null_dir).index(nmin)
-            self._stop_closed_loop(
-                f"力控：该位姿力封闭病态 —— C{i+1} 的零空间份额仅 {nmin:.3f}"
-                f"（阈值 {FORCE_NULL_MIN_SHARE:g}）⟹ 这根缆几乎无法承担预紧，"
-                f"分配必然无解或被它拖成一直收绳。\n"
-                f"当前位姿 roll={roll:+.1f}° pitch={pitch:+.1f}°；"
-                f"请把腕摆离力封闭边界（建议 |roll| ≤ 12°、pitch −20…+25°）再试。")
-            return
-        last = self._tension_last
+        last = self._control_tension()
         if last is None:
             self._stop_closed_loop("力控：张力数据丢失")
             return
-        age_ms = (time.monotonic() - last[0]) * 1000.0
+        age_ms = (time.perf_counter() - last[0]) * 1000.0
         # 2026-11-23：**α 内生**（沿方向的闭式能力）—— 替代旧的"外部按轴二分钳 τ"。
         # 旧做法把 3 缆 2 轴的能力当矩形（每轴独立测），双轴组合会高估 → 砍完仍
         # 不可行 → 误判停环（实测 (0.1,-2.0)）。现在一次算出 α，永远给可行解。
@@ -7516,35 +8498,19 @@ class ScopeWindow(QMainWindow):
         # ---- 力矩修正（慢积分外环，2026-11-24）：把"τ* − 实测τ"的**稳态部分**
         # 用积分补到 τ 命令里。只积分不带 P（见 wrist_force_law.tau_trim_step 说明：
         # τ 误差本身就是内环的响应，加 P 会和内环打架 → 旧实现 Kp_τ=20 就是这样振的）。
-        tau_meas0 = self._tau_meas(roll, pitch, last[1])
         tki = self._cl_fval("tau_ki", 0.0, 0.0, 20.0)
-        if not hasattr(self, "_tau_trim"):
-            self._tau_trim = [0.0, 0.0]
-        if tau_meas0 is not None and tki > 0.0:
-            # 能力受限（α<1）时冻结：差距是物理上限，再积分只会把目标推得更不可行
-            _freeze = getattr(self, "_alpha_limited", False)
-            for _i in range(2):
-                self._tau_trim[_i], _ = tau_trim_step(
-                    p.tau_d[_i] - tau_meas0[_i], self._tau_trim[_i],
-                    tki, self._cl_dt, TAU_TRIM_MAX, freeze=_freeze)
-            self._tau_trim_on = True
-        else:
-            self._tau_trim_on = False
-            if tki <= 0.0:
-                self._tau_trim = [0.0, 0.0]
-        tau_cmd = (p.tau_d[0] + self._tau_trim[0],
-                   p.tau_d[1] + self._tau_trim[1])
+        self._tau_trim_on = tki > 0.0
+        enabled = self._torque_axes()
+        for i in range(2):
+            if not enabled[i] or not self._tau_trim_on:
+                self._tau_trim[i] = 0.0
+        tau_cmd = tuple(p.tau_d[i] + self._tau_trim[i] for i in range(2))
 
         def _solve(r_m, nd, tr, tp, tfl, fmin, fmax):
-            # **2026-11-23：roll 力矩换到模型系**（`τ_model = s·τ_ui`）。
-            # s 由 `_roll_tau_sign()` 给出 = `MODEL_AXIS_SIGN[0]`（模型约定）
-            # × 界面「τ方向」开关（±1）—— 实机方向与模型不一致时不用改代码，
-            # 在该框填 −1 即可（会同时翻转下发与显示的实测 τ，两者永远同号）。
-            tr_model = self._roll_tau_sign() * tau_cmd[0]
-            tp_model = tau_cmd[1]
-            # 给 f_max 留超调余量（见 FORCE_FMAX_HEADROOM_N 注释）
-            headroom = min(FORCE_FMAX_HEADROOM_N, 0.1 * fmax)
-            fmax_alloc = max(fmin + 0.1, fmax - headroom)
+            tr_model, tp_model = ui_to_model_torque(*tau_cmd)
+            fmax_alloc = self._effective_flimits()[1]
+            if fmax_alloc <= fmin:
+                return None, TDA_PRELOAD_INFEASIBLE, math.nan
             f_d, fl, al, info = allocation_step(
                 r_m, nd, tr_model, tp_model, tfl, fmin, fmax_alloc, alpha_cap=acap)
             alloc.update(info)
@@ -7553,15 +8519,16 @@ class ScopeWindow(QMainWindow):
                 self._f_d_last = list(f_d)
             return f_d, fl, al
 
+        values = self._lead_values() if self._in_gui_thread() else self._snapshot()
+        model = self._parse_lead_model(values)
         trim, flags, alpha = wrist_force_v2_step(p, self._force_state, last[1],
-                                                 age_ms, self._cl_dt, _solve)
+                                                 age_ms, self._cl_dt, _solve,
+                                                 use_length_ff=model is None)
         self._alloc_info = alloc
-        self._imp_alpha = (alloc or {}).get("alpha", 1.0)
-        # 供下一拍的力矩修正判断是否"能力受限"（受限时冻结积分，防 windup）
-        self._alpha_limited = alpha < 0.99
-        if flags & FORCE_OVERLOAD:
-            # 过载停环统一交给 `_tension_guard`（同一份 f/fmax，且已做去抖）。
-            # 这里只"本拍不发目标"，等守卫连续超限再停。
+        self._imp_alpha = alpha
+        self._alpha_limited = alpha < acap - 1e-9
+        if flags & FORCE_OVERLOAD and not flags & FORCE_TDA_INFEASIBLE:
+            self._trip_if_over(last, self._tension_limits())
             return
         if flags & FORCE_SENSOR_FAULT:
             # 2026-11-23：负到物理不可能 = 传感器/通道故障。绝不能再"钳 0 继续控"。
@@ -7570,27 +8537,20 @@ class ScopeWindow(QMainWindow):
                 + "/".join(f"{v:.1f}" for v in last[1])
                 + f"] N，阈值 {F_SENSOR_MIN_N:g} N → 检查传感器接线/通道/零点")
             return
-        if getattr(self, "_pose_clamp_delta", (0.0, 0.0)) and max(self._pose_clamp_delta) > POSE_CLAMP_STOP_DEG:
-            dr, dp = self._pose_clamp_delta
-            self._stop_closed_loop(
-                f"力控：位姿超出力封闭可行域 {max(dr, dp):.1f}°（>{POSE_CLAMP_STOP_DEG:g}°）"
-                f"→ 模型 R/n̂ 已与实际几何不符，继续跑会把某根绳收到过载；"
-                f"先把腕摆回可行域（roll −15…+10°, pitch −25…+30°）")
-            return
         if flags & FORCE_TDA_INFEASIBLE:
             # 2026-11-23：**按实际 flag 说清楚**。以前一律报"预紧下限冲突"，
             # 现场 45 次停环全被指错方向（真正原因是力矩在该位姿/该界限下无解）。
             if flags & TDA_PRELOAD_INFEASIBLE:
                 self._stop_closed_loop(
                     f"力控：该位姿下预紧无解 —— 预紧下限 {p.preload_n:g} N 与界限 "
-                    f"[{p.f_min:g},{p.f_max:g}] 及当前 n̂ 冲突（t·n̂ 落在界外）"
-                    f"→ 调小「预紧N」、调大「fmax」，或把腕摆离力封闭边界")
+                    f"[{p.f_min:g},{self._effective_flimits()[1]:g}] 及当前 n̂ 冲突（t·n̂ 落在界外）"
+                    f"→ 检查预紧设置与实际姿态")
             elif flags & TDA_INFEASIBLE:
                 self._stop_closed_loop(
                     f"力控：该力矩在本位姿/本界限下不可实现"
                     f"（τ*=[{p.tau_d[0]:+.3f},{p.tau_d[1]:+.3f}] N·m，"
-                    f"f∈[{p.f_min:g},{p.f_max:g}]，min n̂={min(p.null_dir):.3f}）"
-                    f"→ 减小目标力矩 / 调大 fmax / 摆离边界")
+                    f"f∈[{p.f_min:g},{self._effective_flimits()[1]:g}]，min n̂={min(p.null_dir):.3f}）"
+                    f"→ 减小目标力矩或摆离边界")
             elif flags & TDA_NO_NULL:
                 self._stop_closed_loop(
                     "力控：该位姿无全正零空间（力封闭失败）→ 把腕摆回可行域")
@@ -7599,7 +8559,7 @@ class ScopeWindow(QMainWindow):
                     f"力控：分配失败（flags={flags}）"
                     f"→ τ*=[{p.tau_d[0]:+.3f},{p.tau_d[1]:+.3f}] N·m")
             return
-        if alpha < 0.5:
+        if self._alpha_limited and alpha < ALPHA_WARN:
             # 2026-11-23 用户定案：**不拒绝启动** —— 目标超能力就"给到可行最大"。
             # 这里只做**限频告警**（1 s 一次），把"你填多少、实际只有多少"说清楚；
             # 真正的安全由 `f > f_max` 过载停环负责。
@@ -7614,12 +8574,27 @@ class ScopeWindow(QMainWindow):
                              alpha=round(alpha, 4),
                              m_max=round(self._alloc_info.get("m_max", 0.0), 4))
         if trim is None:
-            self._cl_tick_count = getattr(self, "_cl_tick_count", 0) + 1
-            if self._cl_tick_count % 6 == 0:
-                self._cl_status_set("力控：张力数据过期 → 冻结（电机保持）")
+            self._stop_closed_loop("力控：张力反馈无效或过期")
             return
+        fb = self._tick.feedback
+        # 观测器与指令提交分开。速度由相邻新帧计算，队列合帧不能造成位移追补。
+        self._tick.lead_model = model
+        self._tick.pi_request = tuple(round(x - y) for x, y in zip(trim, self._force_state.ff_counts))
+        self._tick.motion = self._geo_rate.sample(
+            tuple(x[0] for x in fb.encoder), fb.now, p.ff_length, p.k_ff,
+            model.filter_s if model else .02,
+            feedback_at=(fb.tension[0], *(x[0] for x in fb.motor)))
+        if model is not None:
+            if min(last[1]) <= 0:
+                self._stop_closed_loop("协调前馈需要正张力，检查零点及预紧")
+                return
+            try:
+                trim = self._coordinated_lead(model, p, trim, fb)
+            except ValueError as exc:
+                self._stop_closed_loop(f"协调前馈不可用，{exc}")
+                return
         # 力控曲线通道：α + τ 目标（曲线由样本入口统一推实测 τ）
-        now_rel = self._latest_t if self._latest_t is not None else 0.0
+        now_rel = self._control_plot_time()
         self.channels["force_alpha"].buf.append(now_rel, alpha)
         tau = self._tau_meas(roll, pitch, last[1])   # 与张力/张紧模式同一入口（含几何缓存）
         tau_r = tau[0] if tau else 0.0
@@ -7628,7 +8603,23 @@ class ScopeWindow(QMainWindow):
         self.channels["force_tau_pitch_tgt"].buf.append(now_rel, p.tau_d[1])
         # 2026-11-24：三缆目标张力（f_d，分配结果）推曲线，与实测 `tension_f*` 对比
         self._push_tension_tgt_curves(getattr(self, "_f_d_last", None))
-        self._apply_force_step(trim, p.max_trim)
+        for i, ff_i in enumerate(self._force_state.ff_counts):
+            self.channels[f"force_ff_{i + 1}"].buf.append(now_rel, float(ff_i))
+        if not self._apply_force_step(trim, p.max_trim):
+            return
+        self._ff_len_ref = p.ff_length
+        self._allocated_tau = tuple(alpha * x for x in tau_cmd)
+        if tau is not None and tki > 0 and self._entry_ticket is None:
+            for i in range(2):
+                if not enabled[i]:
+                    continue
+                err = min(acap, alpha) * p.tau_d[i] - tau[i]
+                blocked = self._alpha_limited or any(self._force_state.saturated)
+                self._tau_trim[i], _ = tau_trim_step(
+                    err, self._tau_trim[i], tki, self._cl_dt, TAU_TRIM_MAX,
+                    freeze=blocked and err * tau_cmd[i] >= 0)
+        if self._cl_mode == "impedance" and getattr(self, "_imp_auto_on", False):
+            self._imp_log_row(*self._imp_targets, tau)
         self._cl_tick_count = getattr(self, "_cl_tick_count", 0) + 1
         self._record_diag(3, roll, pitch, last[1], tau, p)
         if self._cl_tick_count % 6 == 0:
@@ -7639,8 +8630,7 @@ class ScopeWindow(QMainWindow):
             t_raised = t_used > p.preload_n + 1e-6
             m_max = info.get("m_max", float("nan"))
             # α 乘的是**含修正的命令** tau_cmd（tau* + trim），不是原始 tau*
-            _tc = (p.tau_d[0] + self._tau_trim[0], p.tau_d[1] + self._tau_trim[1])
-            tau_tgt = [alpha * _tc[0], alpha * _tc[1]]
+            tau_tgt = self._allocated_tau
             trim_txt = ""
             if (hasattr(self, "_tau_trim_on") and self._tau_trim_on
                     and (abs(self._tau_trim[0]) > 1e-4 or abs(self._tau_trim[1]) > 1e-4)):
@@ -7648,7 +8638,7 @@ class ScopeWindow(QMainWindow):
             cap_txt = ""
             if self._cl_tick_count % 30 == 0:      # 每 0.3 s 刷一次能力显示
                 cap_txt = "  " + self._capacity_note(
-                    p.r_m, p.null_dir, p.preload_n, p.f_min, p.f_max)
+                    p.r_m, p.null_dir, p.preload_n, p.f_min, self._effective_flimits()[1])
             # 阻抗模式（2026-11-25）：额外显示 D 项的两样东西 ——
             #   ω   = 这一拍的角速度（D 项的输入，调 D 时看它是否合理）
             #   D·ė = D 项实际贡献了多少力矩（对比 τ* 就知道 D 在不在起作用）
@@ -7660,8 +8650,11 @@ class ScopeWindow(QMainWindow):
                 _d = getattr(self, "_imp_d_tau", (0.0, 0.0))
                 imp_txt = (f"  ω=[{_w[0]:+.1f},{_w[1]:+.1f}]°/s"
                            f"  D·ė=[{_d[0]:+.3f},{_d[1]:+.3f}]N·m")
+            lead = getattr(self._tick, "lead", None)
+            if lead is not None:
+                imp_txt += f"  协调前馈 γ={lead.gamma:.2f}" if self._tick.motion.valid else "  协调前馈等待新帧"
             self._cl_status_set(
-                head + "  τ*=[%+.3f,%+.3f]→ατ*=[%+.3f,%+.3f]→实测[%+.3f,%+.3f]N·m"
+                head + "  请求[%+.3f,%+.3f]→分配[%+.3f,%+.3f]→估计[%+.3f,%+.3f]N·m"
                 "  α=%.3f  m_max=%.3f  t=%.2fN%s  f=[%s]N  trim=[%s]c%s%s%s%s"
                 % (p.tau_d[0], p.tau_d[1], tau_tgt[0], tau_tgt[1],
                    tau_r, tau_p, alpha, m_max, t_used,
@@ -7670,27 +8663,15 @@ class ScopeWindow(QMainWindow):
                    "/".join(f"{v:+.0f}" for v in self._force_trim),
                    cap_txt, (f"  {tb}" if tb else ""), trim_txt, imp_txt))
 
-    def _roll_tau_sign(self) -> float:
-        """**力矩链专用的 roll 换号因子**（±1）—— 界面可翻转，2026-11-23。
-
-        背景：角度链路用 `MODEL_AXIS_SIGN[0]`（roll 换号）是确定的；但"力矩 →
-        角度"的方向（即 `R` 的 roll 行符号）在实机上是否与模型一致，**只能靠
-        实验定**（给正力矩看腕往哪转）。为了不再靠改代码/重启来试方向，
-        这里给一个界面开关：
-
-            τ_model = _roll_tau_sign() · τ_ui
-            τ_ui    = _roll_tau_sign() · (R·f)_roll      ← 显示与命令同一个因子
-
-        所以「τ方向」框 = 1（默认，按模型）或 −1（整条力矩链翻一次）。
-        改这个框会**同时**翻转"下发的力矩"和"显示的实测 τ"，两者永远同号。
-        """
-        v = self._cl_fval("roll_tau_sign", 1.0, -1.0, 1.0)
-        return MODEL_AXIS_SIGN[0] if v >= 0.0 else -MODEL_AXIS_SIGN[0]
+    @staticmethod
+    def _roll_tau_sign() -> float:
+        """保持虚功不变。UI 和模型之间的力矩与角度采用同一个正交变换。"""
+        return MODEL_AXIS_SIGN[0]
 
     def _tau_meas(self, roll, pitch, fvals):
-        """实测关节力矩 τ=R(q)·f（N·m）——传感器只给张力，真实力矩经 R 换算。
+        """由电机侧张力估计关节力矩 τ=R(q)·f（N·m），未补偿导管摩擦。
 
-        R 与力控律同一条 θ_model 链（含 δ、0.1° 缓存）；R 无效返回 None。
+        R 与力控律共用同一套模型角及零偏。R 无效返回 None。
 
         **2026-11-23 统一约定**：力矩的"对外口径"是 **UI 角度约定**（与用户填的
         `τ_roll` 框、状态行一致）。R 在**模型系**（`q_model = s_r·q_ui`），
@@ -7701,23 +8682,20 @@ class ScopeWindow(QMainWindow):
         if geo is None:
             return None
         out, _ = geo
-        s_r = self._roll_tau_sign()
-        return (s_r * sum(out.r_m[0][i] * fvals[i] for i in range(3)),
-                sum(out.r_m[1][i] * fvals[i] for i in range(3)))
+        return model_to_ui_torque(*(sum(a * max(0.0, v) for a, v in zip(row, fvals))
+                                    for row in out.r_m))
 
     def _cl_flag(self, key: str, widget) -> bool:
         """跑环标志读取（跨线程安全）：工作线程读快照，GUI 线程读控件。"""
-        snap = getattr(self, "_cl_snap", None)
-        if snap is not None and not self._in_gui_thread():
-            v = snap.get(key)
-            if v is not None:
-                return bool(v)
+        if not self._in_gui_thread():
+            return bool(self._snapshot()[key])
         return bool(widget.isChecked())
 
     def _cl_status_set(self, txt: str) -> None:
         """闭环状态行写文字（跨线程安全）。"""
-        # 注意：这里用 `setText, txt` 形式（不是 `setText(txt)`），
-        # 避免被后面那次「批量改成 _cl_status_set」的替换命中而递归。
+        hz = getattr(self, "_cl_hz", 0.)
+        if self.cl_enabled and self._cl_stop_request is None and hz:
+            txt = f"{hz:.1f} Hz  " + txt
         self._ui_call(self.cl_status.setText, txt)
 
     # ---------- 线程解耦（2026-11-19）：控制环搬到独立线程 ----------
@@ -7764,109 +8742,160 @@ class ScopeWindow(QMainWindow):
         INFO 日志，3 根绳同时控时不会把 host task 压垮。
         返回是否真正交给串口线程；False 时调用方不要更新 targets。
         """
-        if not outs or self.rx_thread is None:
+        if not outs or self.rx_thread is None or self._lease_blocked:
             return False
-        if not self.last_servo_abs_all or len(self.last_servo_abs_all) < 30:
+        fb = getattr(self._tick, "feedback", None)
+        full = fb.abs_all if fb is not None else self.last_servo_abs_all
+        if not full or len(full) < 30:
             self._warn_batch_skip("无 30 路 ABS 快照")
             return False
         if self.rx_thread.tx_queue.qsize() > 200:
             self._warn_batch_skip("下行队列积压")
             return False
-        base = [int(v) for v in self.last_servo_abs_all[:30]]
+        base = [int(v) for v in full[:30]]
         for m in SERVO_TARGETS:
-            v = self.targets.get(m)
+            v = self.targets.get(m) if fb is None or m in self._cl_motor_on else None
             if v is not None:
                 base[m] = int(v)
         for m, out in outs.items():
             base[m] = int(out)
-        ok = self.rx_thread.send(build_motor_pos_abs_cmd(base))
+        frame = build_motor_pos_abs_cmd(base)
+        if getattr(self._tick, "feedback", None) is not None:
+            if self._cl_stop_request is not None or self._lease_blocked:
+                return False
+            deadline = min(fb.status_at + P4_MAX_S,
+                           min(ts for ts, *_ in fb.encoder) + POSE_MAX_S,
+                           min(fb.motor[m - 27][0] for m in self._cl_motor_on) + POSE_MAX_S)
+            if self._cl_mode != "position":
+                if fb.tension is None:
+                    return False
+                deadline = min(deadline, fb.tension[0] + STALE_MS / 1000)
+            if getattr(self._tick, "lead", None) and any(self._tick.lead.ff):
+                deadline = min(deadline, min(fb.tension[0], *(x[0] for x in (*fb.motor, *fb.encoder)))
+                               + FF_MAX_DT)
+            if time.perf_counter() > deadline:
+                return False
+            if hasattr(self.rx_thread, "send_motion"):
+                self._tick.ticket = self.rx_thread.send_motion(frame, self._motion_epoch, deadline)
+                return self._tick.ticket is not None
+        ok = self.rx_thread.send(frame)
         if not ok:
             self._warn_batch_skip("串口线程已停止")
         return ok
 
-    def _apply_force_step(self, step, max_trim: float) -> None:
-        """三力控模式统一出口（增量式，基准 = **实测当前位置**）。
+    def _travel_bounds(self, i, origin, max_trim):
+        base = self._force_base[i]
+        return (max(base - int(max_trim), origin - MOTOR_SOFT_LIMIT),
+                min(base + int(max_trim), origin + MOTOR_SOFT_LIMIT))
 
-        out = 实测当前位置 + 本拍整数步长；max_trim 限制"相对进入点的累计行程"，
-        堵转/丢帧时目标不漂。三根绳的目标合并成一帧 0xD3 下发。
+    def _coordinated_lead(self, model, p, pi, fb):
+        lo, hi = [], []
+        for i, motor in enumerate(MOTOR_FOR_CABLE):
+            origin = self._motor_origin.get(motor)
+            if origin is None or self._force_base is None:
+                raise ValueError("缺少电机起点")
+            a, b = self._travel_bounds(i, origin, p.max_trim)
+            pos = self._motor_pos_now(motor)
+            lo.append(a - pos)
+            hi.append(b - pos)
+        limits = p.max_step3 or (p.max_step,) * 3
+        bounds = (fb.tension[1], p.f_min,
+                  self._effective_flimits()[1], p.trim_sign)
+        result = coordinate_lead(
+            model, CL_LOOP_PERIOD_S, self._tick.motion.velocity, p.ff_gain,
+            pi, limits, lo, hi, tension_bounds=bounds)
+        self._tick.lead = result
+        self._tick.travel_limited = tuple(
+            not lo[i] <= pi[i] + result.requested[i] <= hi[i]
+            or not lo[i] <= pi[i] <= hi[i] for i in range(3))
+        for i, allocated in enumerate(result.pi):
+            # 只在 PI 自身被裁剪时阻止同向积分，不因几何缩放冻结纠偏。
+            self._force_state.apply_travel_limit(i, pi[i] - allocated, p.trim_sign[i])
+        self._force_state.ff_counts[:] = result.ff
+        return result.step
 
-        **历史教训（2026-11-20，别再试）**：11-19 曾把基准改成"上一帧目标"，
-        想让目标值跑在前面给伺服"跑道"加速。结果 `max_step=20` 时目标值以 2000 c/s
-        前进、伺服只能 ~1000 c/s，目标值相对实测越积越远（直到 max_trim=5000），
-        执行器被顶成 bang-bang → **现场剧烈振荡**。
-        要提速应该动伺服的**速度/加速度指令**，或把 `max_step` 降到 ≈ 伺服能力
-        （1000 c/s → 10 counts/帧），**不能**让目标值跑在实测前面。至于"松绳时
-        目标值该不该持续前进"，见 `_apply_force_step` 的收绳阶段方案（有上限、可退出）。
-        """
+    def _blocked_pull(self, i, delta, sign):
+        """达到工作上限时只能保持或放绳，最终电机指令也要约束 PI 和前馈之和。"""
+        sample = self._control_tension()
+        if sample is None or sign * delta <= 0:
+            return False
+        limits = self._tension_limits()
+        return limits is not None and sample[1][i] >= limits.working
+
+    def _apply_force_step(self, step, max_trim: float) -> bool:
+        """包括零步长在内，每台已启用电机都以本拍实测值重新生成目标。"""
         origins = [self._motor_origin.get(m) for m in MOTOR_FOR_CABLE]
-        if any(o is None for o in origins):
+        if any(o is None for o in origins) or self._force_base is None:
             self._stop_closed_loop("缺少电机起点")
-            return
-        # 2026-11-23 防御：`_force_base` 只有在力控族模式启动时才初始化。
-        # 若某条路径漏了（阻抗模式曾经就是这样），这里就地补一个基准，
-        # 而不是让 `base - max_trim` 抛 TypeError 把控制线程打死。
-        if getattr(self, "_force_base", None) is None:
-            self._force_base = [self._motor_pos_now(m) for m in MOTOR_FOR_CABLE]
+            return False
         need_send = getattr(self, "_force_need_send", False)
-        now_rel = self._latest_t if self._latest_t is not None else 0.0
+        now_rel = self._control_plot_time()
+        state = self._force_state if self._cl_mode in ("force", "impedance") else self._tension_state
+        signs = self._force_trim_sign()
+        if signs is None:
+            self._stop_closed_loop("缆绳标定方向无效")
+            return False
         outs = {}
+        travel = list(getattr(self._tick, "travel_limited", (False,) * 3))
         for i, m in enumerate(MOTOR_FOR_CABLE):
-            n = int(step[i])
-            if n == 0 and not need_send:
+            if m not in self._cl_motor_on:
+                state.integ[i] = state.resid[i] = self._force_trim[i] = 0.0
                 continue
             cur = self._motor_pos_now(m)
-            base = self._force_base[i]
-            out = cur + n
-            # 相对进入点的累计行程夹紧（堵转/丢帧时目标不漂）
-            out = max(base - int(max_trim), min(base + int(max_trim), out))
-            out = max(origins[i] - MOTOR_SOFT_LIMIT,
-                      min(origins[i] + MOTOR_SOFT_LIMIT, out))
-            if m in self._cl_motor_on:
-                outs[m] = out
-                self.channels[f"m{m}_tgt"].buf.append(now_rel, float(out))
-                self.channels[f"force_trim_{i + 1}"].buf.append(
-                    now_rel, float(out - base))
-                self._force_trim[i] = float(out - base)
+            lo, hi = self._travel_bounds(i, origins[i], max_trim)
+            if not lo <= cur <= hi:
+                self._stop_closed_loop(f"M{m} 实测位置超出允许行程")
+                return False
+            raw = cur + int(step[i])
+            out = max(lo, min(hi, raw))
+            travel[i] |= raw != out
+            if need_send or self._blocked_pull(i, out - cur, signs[i]):
+                out = cur
+                state.resid[i] = 0.
+                if need_send or state.integ[i] > 0.:
+                    state.integ[i] = 0.
+                state.saturated[i] = True
             else:
-                # 未勾选的缆不驱动、也不计入 trim 展示（否则状态行的 trim
-                # 会混进没被下发的缆，看着像在动实际没动）。
-                self._force_trim[i] = 0.0
-        sent = self._send_motor_batch(outs)
-        if sent:
-            for m, out in outs.items():
-                self.targets[m] = out
-        if need_send and sent:
-            self._force_need_send = False
+                state.apply_travel_limit(i, raw - out, signs[i])
+            if need_send or out != self.targets.get(m):
+                outs[m] = out
+        if outs and not self._send_motor_batch(outs):
+            self._stop_closed_loop("张力环指令发送失败")
+            return False
+        if need_send:
+            self._entry_ticket = getattr(self._tick, "ticket", None)
+        self._force_need_send = False
+        self._tick.travel_limited = tuple(travel)
+        self.targets.update(outs)
+        for i, m in enumerate(MOTOR_FOR_CABLE):
+            if m in self._cl_motor_on:
+                out = self.targets[m]
+                self._force_trim[i] = float(out - self._force_base[i])
+                self.channels[f"m{m}_tgt"].buf.append(now_rel, float(out))
+                self.channels[f"force_trim_{i + 1}"].buf.append(now_rel, self._force_trim[i])
+        return True
+
 
     def _force_tick_prelude(self, roll: float, pitch: float, name: str):
         """三力控模式共用的逐拍前置：越界停 / 张力丢失停。
         返回 (last|None)——None 时调用方直接 return（内部已处理提示）。"""
-        # 2026-12-02：与 `wrist_model.RANGE_DEG` 同步放宽（原 ±30 / −30~+50）。
-        # 这是**最后一道兜底**（比工程可用域再外扩一圈），不是几何边界：
-        # 真正的力封闭数学边界是 roll ±120°、pitch −42.5~+88°，但
-        # pitch 负向 −40° 以下能力趋零（0.02 N·m），继续控只会内环饱和。
+        # 直接张力模式不依赖力封闭分配，也要独立检查实测关节行程。
         if abs(roll) > 60.0 or pitch < -40.0 or pitch > 60.0:
             self._stop_closed_loop(
                 f"{name}：关节越界 ROLL{roll:+.1f}° PITCH{pitch:+.1f}°")
             return None
-        last = self._tension_last
+        last = self._control_tension()
         if last is None:
             self._stop_closed_loop(f"{name}：张力数据丢失")
             return None
         return last
-
-    def _force_tick_freeze(self, name: str) -> None:
-        """STALE 冻结提示（33Hz 节流），三力控模式共用。"""
-        self._cl_tick_count = getattr(self, "_cl_tick_count", 0) + 1
-        if self._cl_tick_count % 6 == 0:
-            self._cl_status_set(f"{name}：张力数据过期 → 冻结（电机保持）")
 
     def _force_tick_apply(self, name: str, p, trim, flags, last,
                           roll: float, pitch: float, mode_id: int = 0,
                           f_target=None):
         """三个力控模式共用的收尾（2026-11-19 抽出，原来三份重复）。
 
-        顺序：过载 → 停环；trim 缺失（过期/无零空间）→ 冻结；否则
+        顺序：过载 → 停环；trim 缺失（过期/无零空间）→ 停环；否则
         量 τ、下发步长、累加拍数。
 
         Args:
@@ -7880,7 +8909,7 @@ class ScopeWindow(QMainWindow):
             ok=False 时调用方直接 return（停环/冻结已在此处理）。
         """
         if flags & FORCE_OVERLOAD:
-            # 停环由 `_tension_guard` 统一下结论（含 3 拍去抖），这里只本拍不下发。
+            self._trip_if_over(last, self._tension_limits())
             return False, None, 0
         if flags & FORCE_SENSOR_FAULT:
             # 2026-12-07：负到物理不可能 = 传感器/通道故障（不是松绳）。
@@ -7891,13 +8920,15 @@ class ScopeWindow(QMainWindow):
                 + f"] N，阈值 {F_SENSOR_MIN_N:g} N → 检查传感器接线/通道/零点")
             return False, None, 0
         if trim is None:
-            self._force_tick_freeze(name)
+            self._stop_closed_loop(f"{name}：张力读数失效")
             return False, None, 0
         tau = self._tau_meas(roll, pitch, last[1])   # 状态行用；曲线由样本入口统一推
         if f_target is not None:
             self._push_tension_tgt_curves(f_target)
-        self._apply_force_step(trim, p.max_trim)
+        if not self._apply_force_step(trim, p.max_trim):
+            return False, None, 0
         self._cl_tick_count = getattr(self, "_cl_tick_count", 0) + 1
+        self._tick.force_targets = tuple(f_target) if f_target is not None else (None,) * 3
         self._record_diag(mode_id, roll, pitch, last[1], tau, p)
         return True, tau, self._cl_tick_count
 
@@ -7913,7 +8944,7 @@ class ScopeWindow(QMainWindow):
             return
         if len(vals) < 3:
             return
-        rel = self._latest_t if self._latest_t is not None else 0.0
+        rel = self._control_plot_time()
         for i, v in enumerate(vals, start=1):
             ch = self.channels.get(f"tension_f{i}_tgt")
             if ch is not None and math.isfinite(v):
@@ -7925,8 +8956,9 @@ class ScopeWindow(QMainWindow):
     # 与力状态卡（只有 t/τR/τP/t）互补：这里有三缆张力和位姿。
     def _record_diag(self, mode_id: int, roll: float, pitch: float,
                      fvals, tau, p) -> None:
-        """20 Hz 抽样记录一行（100 Hz 主循环每 5 拍取 1）。"""
-        if self._cl_tick_count % 5 != 0:
+        """自动记录逐拍。手动导出的张力、张紧仍按每五拍缓存。"""
+        manual = mode_id == 3 or self._cl_tick_count % 5 == 0
+        if not manual and self._experiment is None:
             return
         n = getattr(p, "null_dir", None)
         if n is None:                       # 张力模式没有 null_dir → 用几何缓存里的 n̂
@@ -7937,20 +8969,73 @@ class ScopeWindow(QMainWindow):
         pre = getattr(p, "t_target", None)
         if pre is None:
             pre = getattr(p, "preload_n", float("nan"))
-        t_rel = self._latest_t if self._latest_t is not None else 0.0
-        self._diag_rows.append((
+        fb = self._tick.feedback
+        t_rel = fb.now - self.t0
+        ages = [(fb.now - stamp) * 1000 for stamp in
+                (fb.tension[0], min(v[0] for v in fb.encoder), min(v[0] for v in fb.motor), fb.status_at)]
+        request = p.tau_d if mode_id == 3 else (math.nan, math.nan)
+        allocated = self._allocated_tau if mode_id == 3 else (math.nan, math.nan)
+        state = self._force_state if mode_id == 3 else self._tension_state
+        row = (
             t_rel, float(mode_id), roll, pitch,
             fvals[0], fvals[1], fvals[2], t_m,
             (tau[0] if tau else float("nan")) * 1000.0,   # mN·m（保留 2 位小数）
             (tau[1] if tau else float("nan")) * 1000.0,
             float(pre),
-            self._force_trim[0], self._force_trim[1], self._force_trim[2]))
+            *self._force_trim, self._cl_dt * 1000, *ages,
+            *(x * 1000 for x in request), *(x * 1000 for x in allocated),
+            self._imp_alpha if mode_id == 3 else math.nan,
+            *state.p_counts, *state.i_counts, *map(int, state.saturated),
+            int(self._cl_mode == "impedance"),
+            self._cl_fval("alpha_cap", 1., .05, 1.) if mode_id == 3 else math.nan,
+            *(tuple(map(int, self._torque_axes())) if mode_id == 3 else (0, 0)))
+        if mode_id == 3:
+            imp = self._cl_mode == "impedance"
+            rates = self._imp_omega if imp else self._diag_rate.update(
+                *(self._axis_deg(j, x[1]) for j, x in zip((16, 17), fb.encoder)),
+                min(x[0] for x in fb.encoder))
+            r_ui = tuple(tuple(s * a for a in axis) for s, axis in zip(MODEL_AXIS_SIGN, p.r_m))
+            errors = tracking_errors(r_ui, n, fvals, self._f_d_last)
+            lead = getattr(self._tick, "lead", None)
+            trace = force_trace.capture(
+                self._tick, self.t0, self._cl_beat, targets=self.targets,
+                angles=self._imp_targets if imp else (math.nan, math.nan), rates=rates,
+                tension=self._f_d_last, preload=self._alloc_info["t"], errors=errors,
+                beta=p.ff_gain, ff=state.ff_counts, pi=lead.pi if lead else self._tick.pi_request)
+            row += (trace,)
+            self._tick.recorded = True
+        self._tick.diag = row
+        if manual:
+            self._diag_rows.append(row)
+
+    def _record_rejected_force_tick(self):
+        """记录未生成控制量的拍次，不沿用上次目标和估计值。"""
+        fb = self._tick.feedback
+        if self.t0 is None:
+            return
+        row = [math.nan] * (1 + len(force_trace.BASE_HEADER))
+        row[0:2] = [fb.now - self.t0, 3]
+        if fb.tension and len(fb.tension[1]) == 3:
+            row[4:7] = fb.tension[1]
+        row[14] = self._cl_dt * 1000.
+        row[1 + force_trace.BASE_HEADER.index("impedance")] = int(self._cl_mode == "impedance")
+        # 停环拍也保留该拍配置，用于定位是哪个算法触发保护。无效参数不能再次触发解析异常。
+        values = self._lead_values() if self._in_gui_thread() else self._snapshot()
+        try:
+            self._tick.lead_model = self._parse_lead_model(values)
+            beta = float(values.get("ff_len", "").strip() or 0)
+        except (KeyError, ValueError):
+            beta = math.nan
+        row.append(force_trace.capture(self._tick, self.t0, self._cl_beat,
+                                       stopped=self._cl_stop_request is not None, beta=beta))
+        self._tick.diag = tuple(row)
+        self._diag_rows.append(self._tick.diag)
 
     def _export_diag_csv(self) -> None:
         """导出诊断 CSV。
 
         位置模式：t_s, roll, pitch, tgt_roll, tgt_pitch, 下发目标 counts, 实测 counts（20 Hz）
-        力控/张力：t_s, mode, roll, pitch, f1..f3, t_meas, τ(2), 预紧, trim(3)（20 Hz）
+        力矩和阻抗逐拍附加前馈、时序及限幅。张力和张紧保留 20 Hz。
         混合模式：三绳实测张力、电机位置、复位绳及两轴前馈状态。
         """
         if self._cl_mode == "c1_position":
@@ -7961,17 +9046,7 @@ class ScopeWindow(QMainWindow):
             name = "diag_c1_position_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3] + ".csv"
             path = dump_csv(
                 name,
-                header=["roll_deg", "pitch_deg", "tgt_roll_deg", "tgt_pitch_deg",
-                        "c1_n", "c1_target_n", "tgt_c1_c", "tgt_c2_c", "tgt_c3_c",
-                        "meas_c1_c", "meas_c2_c", "meas_c3_c", "c1_pid_c", "c1_ff_c",
-                        "angle_ff_gain", "c1_ff_gain", "angle_flags",
-                        "c1_step_limited", "c1_travel_limited", "c23_step_limited",
-                        "c1_age_ms", "command_sent", "c2_n", "c3_n",
-                        "return_cable", "return_n", "return_target_n", "return_pid_c",
-                        "return_ff_c", "return_ff_gain", "return_step_limited",
-                        "return_travel_limited", "angle_step_limited",
-                        "return_age_ms", "roll_ff_on", "pitch_ff_on",
-                        "roll_ff_gain", "pitch_ff_gain"],
+                header=list(wrist_experiment.HYBRID),
                 t=[row[0] for row in rows],
                 columns=[list(col) for col in zip(*(row[1:] for row in rows))])
             self._ctrl_status(
@@ -7989,9 +9064,7 @@ class ScopeWindow(QMainWindow):
             cols = list(zip(*[r[1:] for r in rows]))
             path = dump_csv(
                 name,
-                header=["roll_deg", "pitch_deg", "tgt_roll_deg", "tgt_pitch_deg",
-                        "tgt27_c", "tgt28_c", "tgt29_c",
-                        "meas27_c", "meas28_c", "meas29_c"],
+                header=list(wrist_experiment.POSITION),
                 t=[r[0] for r in rows],
                 columns=[list(c) for c in cols])
             self._ctrl_status(
@@ -7999,19 +9072,16 @@ class ScopeWindow(QMainWindow):
                  else "诊断：导出失败（路径校验不过）"), log=False)
             return
         rows = list(self._diag_rows)
-        if len(rows) < 2:
+        if not rows or (len(rows) < 2 and not isinstance(rows[0][-1], force_trace.Trace)):
             self._ctrl_status("诊断：还没有数据（先跑一次闭环 ≥1 秒）", log=False)
             return
         name = ("diag_" + datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
                 + ".csv")
-        cols = list(zip(*[r[1:] for r in rows]))
-        path = dump_csv(
-            name,
-            header=["mode", "roll_deg", "pitch_deg", "f1_N", "f2_N", "f3_N",
-                    "t_meas_N", "tau_r_mNm", "tau_p_mNm", "preload_N",
-                    "trim1_c", "trim2_c", "trim3_c"],
-            t=[r[0] for r in rows],
-            columns=[list(c) for c in cols])
+        extended = isinstance(rows[0][-1], force_trace.Trace)
+        header = force_trace.BASE_HEADER + (force_trace.EXTRA_HEADER if extended else ())
+        cols = zip(*(r[1:-1] + r[-1].export() if extended else r[1:] for r in rows))
+        path = dump_csv(name, header=list(header), t=[r[0] for r in rows],
+                        columns=list(cols), value_precision=6 if extended else 2)
         self._ctrl_status(
             (f"诊断：已导出 {len(rows)} 行 → {name}" if path
              else "诊断：导出失败（路径校验不过）"), log=False)
@@ -8026,17 +9096,12 @@ class ScopeWindow(QMainWindow):
         if last is None:
             return
         sine_txt = ""
-        # 自愈（2026-11-25）：正在跑自动调参/正弦但没有记录文件 → 就地开一个，
-        # 避免"跑完 98 s 才发现没落盘"。
-        _want_log = ((getattr(self, "cl_auto_tune_check", None) is not None
-                      and self.cl_auto_tune_check.isChecked())
-                     or (getattr(self, "cl_tension_sine_check", None) is not None
-                         and self.cl_tension_sine_check.isChecked()))
-        if _want_log and getattr(self, "_sine_log_fp", None) is None:
-            self._sine_log_open()
-        # 2026-11-24：**自动调参**优先（与正弦互斥）。序列见 wrist_autotune。
-        if (getattr(self, "cl_auto_tune_check", None) is not None
-                and self.cl_auto_tune_check.isChecked()):
+        # 正弦和调参文件由 GUI 在闭环启动或运行中切换测试时创建。
+        auto = self._cl_flag("__auto", self.cl_auto_tune_check)
+        if (auto or self._cl_flag("__sine", self.cl_tension_sine_check)) and getattr(self, "_sine_log_fp", None) is None:
+            self._stop_closed_loop("张力测试记录不可用")
+            return
+        if auto:
             if self._auto_t0_pc is None:
                 self._auto_t0_pc = time.perf_counter()
             t_auto = time.perf_counter() - self._auto_t0_pc
@@ -8057,8 +9122,7 @@ class ScopeWindow(QMainWindow):
             sine_txt = (f"  🤖{idx + 1}/{wrist_autotune.stage_count()} {name}"
                         f" t={local:.1f}s → {tgts[0]:.2f}N")
         # 手动正弦跟随（与自动调参互斥）
-        elif (getattr(self, "cl_tension_sine_check", None) is not None
-                and self.cl_tension_sine_check.isChecked()):
+        elif self._cl_flag("__sine", self.cl_tension_sine_check):
             f_sine, why = self._tension_sine_targets(p.f_target)
             if f_sine is None:
                 self._stop_closed_loop(f"正弦跟随：{why}")
@@ -8070,9 +9134,25 @@ class ScopeWindow(QMainWindow):
             sine_txt = (f"  🔁A={self._cl_fval('sine_amp', 1.0, 0.0, 100.0):.2f}N"
                         f" f={self._cl_fval('sine_hz', 0.5, 0.0, 20.0):.3f}Hz"
                         f" t={time.monotonic() - (self._sine_t0 or time.monotonic()):.1f}s")
-        age_ms = (time.monotonic() - last[0]) * 1000.0
+        age_ms = (time.perf_counter() - last[0]) * 1000.0
+        working = self._effective_flimits()[1]
+        if max(p.f_target) > working:
+            p = self._retarget(p, tuple(min(v, working) for v in p.f_target))
         trim, flags = wrist_tension_step(p, self._tension_state, last[1],
                                          age_ms, self._cl_dt)
+        # 输出分解推曲线（P/I/D 各多少 counts，只观测）
+        if trim is not None:
+            now_rel = self._control_plot_time()
+            st = self._tension_state
+            for i in (1, 2, 3):
+                self.channels[f"force_p_{i}"].buf.append(
+                    now_rel, float(st.p_counts[i - 1]))
+                self.channels[f"force_i_{i}"].buf.append(
+                    now_rel, float(st.i_counts[i - 1]))
+                self.channels[f"force_d_{i}"].buf.append(
+                    now_rel, float(st.d_counts[i - 1]))
+                self.channels[f"force_ff_{i}"].buf.append(
+                    now_rel, float(st.ff_counts[i - 1]))
         ok, tau, n = self._force_tick_apply("张力控制", p, trim, flags, last,
                                             roll, pitch, mode_id=1,
                                             f_target=getattr(p, "f_target", None))
@@ -8099,8 +9179,18 @@ class ScopeWindow(QMainWindow):
     # 频率/幅值/符号写在文件头注释里，事后可离线算幅值比与相位滞后。
     SINE_LOG_DIR = "sine"
 
+    def _sine_test_selected(self):
+        if self._cl_mode == "tension":
+            return self.cl_tension_sine_check.isChecked() or self.cl_auto_tune_check.isChecked()
+        if self._cl_mode == "c1_position":
+            return self.cl_c1_sine_check.isChecked() or self.cl_c1_auto_check.isChecked()
+        return False
+
     def _sine_log_open(self) -> None:
-        """开一个新的正弦记录文件（勾上「正弦跟随」时调用）。失败不影响控制。"""
+        """停环时预选测试只改设置，不能提前建空表。"""
+        if (not self.cl_enabled or self._cl_stop_request is not None
+                or not self._sine_test_selected()):
+            return
         self._sine_log_close()
         try:
             d = str(REPO_ROOT / "run_data" / self.SINE_LOG_DIR)
@@ -8161,7 +9251,7 @@ class ScopeWindow(QMainWindow):
             fp.write(f"# kp_f={_raw('kp_f')} ki_f={_raw('ki_f')} "
                      f"i_term_lim={_raw('i_term_lim')} "
                      f"max_step_f={_raw('max_step_f')} "
-                     f"f_min={_raw('f_min')} fmax_f={_raw('fmax_f')} "
+                     f"f_min={_raw('f_min')} f_work={_raw('f_work')} fmax_f={_raw('fmax_f')} "
                      f"trim_sign={_raw('trim_sign')}\n")
             # 2026-11-26：混合模式（C1 单路张力 + 双轴角度）单独记一段，
             # 否则事后无法从文件头判断这组数据是哪套增益跑出来的。
@@ -8180,7 +9270,7 @@ class ScopeWindow(QMainWindow):
                 fp.write(f"# Roll前馈={ff_roll} 系数={_rawc('pos_ff')} "
                          f"Pitch前馈={ff_pitch} 系数={_rawc('pos_ff_pitch')} 逐绳Roll/Pitch PI "
                          + " ".join(gains) + "\n")
-            fp.write("# 注意：t_s 从勾选时刻起算；tgt=目标张力[N]；f=实测张力[N]；"
+            fp.write("# 注意：t_s 从本轮测试文件创建时刻起算；tgt=目标张力[N]；f=实测张力[N]；"
                      "trim=本拍位置增量[counts]\n")
             fp.write("t_s,roll_deg,pitch_deg,"
                      "f1_tgt,f2_tgt,f3_tgt,f1,f2,f3,"
@@ -8317,6 +9407,8 @@ class ScopeWindow(QMainWindow):
             pass
         for note in notes:
             self._ctrl_status("🤖 " + note, log=True)
+        if not getattr(self, "_tension_auto_apply", True):
+            return False
         if conv:
             self._ctrl_status("✅ 自动调参收敛（增益变化已小于阈值）", log=True)
             return False
@@ -8324,7 +9416,7 @@ class ScopeWindow(QMainWindow):
             self._ctrl_status(f"⏹ 自动调参用完 {max_rounds} 轮", log=True)
             return False
         # 把新增益写回界面（GUI 线程），等一拍让快照刷新，再开下一轮
-        self._ui_call(self._apply_autotune_gains, new)
+        self._queue_gains(self._apply_autotune_gains, new)
         self._force_state.reset()
         self._tension_state.reset()
         self._force_base = [self._motor_pos_now(m) for m in MOTOR_FOR_CABLE]
@@ -8333,11 +9425,28 @@ class ScopeWindow(QMainWindow):
         self._auto_stage = -1
         self._auto_kind = ""
         self._auto_round = rnd + 1
-        self._sine_log_open()
         self._ctrl_status(
             f"🔁 进入第 {self._auto_round + 1}/{max_rounds} 轮（增益已更新）",
             log=True)
         return True
+
+    def _queue_gains(self, apply, gains):
+        """新一轮在 GUI 确认同一会话的参数快照后开始。"""
+        self._gain_pending = True
+        session = self._cl_loop
+        def commit():
+            if not self.cl_enabled or self._cl_loop is not session or self._cl_stop_request is not None:
+                return
+            try:
+                apply(gains)
+                self._refresh_cl_param_cache()
+                if self._cl_mode != "impedance":
+                    self._sine_log_open()
+            except Exception as exc:
+                self._stop_closed_loop(f"自动调参写入失败：{exc}")
+            finally:
+                self._gain_pending = False
+        self._ui_call(commit)
 
     def _apply_autotune_gains(self, g) -> None:
         """把新增益写进输入框（**必须在 GUI 线程**，由 `_ui_call` 投递）。"""
@@ -8398,10 +9507,11 @@ class ScopeWindow(QMainWindow):
             self._imp_auto_t0 = None
             self._imp_auto_stage = -1
             self._imp_auto_on = True
-            roll = round_tgt = self._cl_fval("roll_tgt", 0.0, -90.0, 90.0)
-            pitch = self._cl_fval("pitch_tgt", 0.0, -90.0, 90.0)
+            if not any(self._torque_axes()):
+                self._imp_auto_on = False
+                return "阻抗调参至少需启用一轴"
             msg = (f"阻抗调参开始：{rounds} 轮 × {wrist_imp_tune.total_seconds():g}s"
-                   f"（基准 {roll:+.1f}/{pitch:+.1f}°）")
+                   "（启用轴基准 0°，按既定阶跃序列）")
             self._autotune_log("🤖 " + msg)
             self._on_cl_enable_and_run()
             return msg
@@ -8410,6 +9520,7 @@ class ScopeWindow(QMainWindow):
             return "请先把主界面模式切到「张力控制」"
         if self.cl_enabled:
             return "已经在跑了，先停环"
+        self._tension_auto_apply = auto_apply
         self.cl_edits["auto_rounds"].setText(str(rounds))
         self._auto_round = 0
         self._auto_t0_pc = None
@@ -8422,6 +9533,7 @@ class ScopeWindow(QMainWindow):
         return msg
 
     def autotune_stop(self) -> str:
+        self._want_closed_loop = False
         self._imp_auto_on = False
         if self.cl_enabled:
             self._stop_closed_loop("🤖 自动调参（窗口）手动停止")
@@ -8430,21 +9542,15 @@ class ScopeWindow(QMainWindow):
     def _on_cl_enable_and_run(self) -> None:
         """窗口里的「开始」：先使能（未使能时）再起环。"""
         try:
-            if not self.armed:
-                self._on_enable_direct()
-                from PySide6.QtCore import QTimer
-                QTimer.singleShot(1200, self._start_loop_if_armed)
-                return
             self._toggle_closed_loop()
         except Exception as exc:                     # 窗口里要看到失败原因
             self._autotune_log(f"!! 启动失败：{exc!r}")
 
-    def _start_loop_if_armed(self) -> None:
-        if self.armed and not self.cl_enabled:
-            self._toggle_closed_loop()
-
     def _autotune_log(self, text: str) -> None:
         """自动调参日志：既进小窗口，也进状态行/安全日志。"""
+        if not self._in_gui_thread():
+            self._ui_call(self._autotune_log, text)
+            return
         w = getattr(self, "_autotune_win", None)
         if w is not None:
             try:
@@ -8484,7 +9590,7 @@ class ScopeWindow(QMainWindow):
                     other.setChecked(False)
             except (AttributeError, RuntimeError):
                 pass
-            self._sine_log_open()           # 每次开启都换一份文件
+            self._sine_log_open()
             is_auto = other is getattr(self, "cl_c1_sine_check", None)
             self._ctrl_status(
                 ("🧪 混合自动调参已开：" + hybrid_autotune.summary_text().replace("C1", "复位绳")) if is_auto
@@ -8501,10 +9607,10 @@ class ScopeWindow(QMainWindow):
             if getattr(self, "cl_auto_tune_check", None) is not None \
                     and self.cl_auto_tune_check.isChecked():
                 self.cl_auto_tune_check.setChecked(False)
-            self._sine_log_open()          # 每次勾上都开新文件（频率改了就换一份）
+            self._sine_log_open()
             self._ctrl_status(
                 "🔁 正弦跟随已开：目标 = 基值 + 符号·A·sin(2πft+φ)"
-                "（t 从此刻算起，起点为基值）", log=False)
+                "（t 从闭环内首次运行正弦时算起）", log=False)
         else:
             self._sine_log_close()
             self._ctrl_status("⏹ 正弦跟随已关：目标回到常数「C目标N」", log=False)
@@ -8514,7 +9620,7 @@ class ScopeWindow(QMainWindow):
 
             f_target_i = base_i + sign_i · A · sin(2π f t + φ)
 
-        · `t` 从勾上「正弦跟随」那一刻算起（`_sine_t0`），所以起点严格等于基值；
+        · `t` 从闭环内首次计算正弦目标时算起（`_sine_t0`）；
         · 目标先夹到 `[f_min, f_max−余量]` —— 幅度填太大不会撞界停环，只会削顶；
         · 任何一项非法（幅度/频率/符号）→ 返回 `(None, 说明)` 交给调用方报错。
 
@@ -8527,8 +9633,7 @@ class ScopeWindow(QMainWindow):
             phase = math.radians(self._cl_fval("sine_phase", 0.0, -360.0, 360.0))
         except (TypeError, ValueError):
             return None, "正弦参数读取失败"
-        raw = (self.cl_edits.get("sine_sign").text()
-               if self.cl_edits.get("sine_sign") is not None else "1,1,1")
+        raw = self._cl_text("sine_sign", "1,1,1")
         try:
             signs = [float(v) for v in raw.replace("，", ",").split(",")]
             if len(signs) != 3:
@@ -8541,9 +9646,7 @@ class ScopeWindow(QMainWindow):
             self._sine_t0 = now
         t = now - self._sine_t0
         fmin, fmax, _ok = self._effective_flimits()
-        # 削顶而不是撞界：留 1 N（或 4%）给超调，与分配层的 headroom 口径一致
-        hi = max(fmin + 0.1, fmax - min(FORCE_FMAX_HEADROOM_N, 0.04 * fmax))
-        out = sine_target_step(base_target, amp, hz, phase, t, signs, fmin, hi)
+        out = sine_target_step(base_target, amp, hz, phase, t, signs, fmin, fmax)
         if not out:
             return None, "正弦目标生成失败（参数或基值非法）"
         return out, ""
@@ -8566,12 +9669,13 @@ class ScopeWindow(QMainWindow):
         """100Hz 张紧控制（新结构）：t* → f_d = t*·n̂ → 三缆各自 PID（复用张力环）。"""
         p = self._tight_params(roll, pitch)
         if p is None:
-            self._stop_closed_loop("张紧控制：参数非法或该位姿 R(q) 无效")
+            issue = self._force_geometry(roll, pitch)[1]
+            self._stop_closed_loop("张紧控制：" + (issue or "预紧目标不在可行区间或参数非法"))
             return
         last = self._force_tick_prelude(roll, pitch, "张紧控制")
         if last is None:
             return
-        age_ms = (time.monotonic() - last[0]) * 1000.0
+        age_ms = (time.perf_counter() - last[0]) * 1000.0
         f_d = self._tight_f_target(p)
         # 目标必须先过三缆阈值（可行域检查已保证 t* 区间，这里再兜一道）
         bad = [i for i in range(3) if not (p.f_min <= f_d[i] <= p.f_max)]
@@ -8583,8 +9687,13 @@ class ScopeWindow(QMainWindow):
             return
         tp = WristTensionParams(
             f_target=f_d, kp=p.kp, ki=p.ki, max_step=p.max_step,
-            trim_sign=p.trim_sign, max_trim=p.max_trim, f_max=p.f_max,
-            deadband=p.deadband, i_term_lim=p.i_term_lim)
+            trim_sign=p.trim_sign, max_trim=p.max_trim, f_max=self._force_fmax(),
+            deadband=p.deadband, i_term_lim=p.i_term_lim,
+            kp3=self._cl_fval3("kp_f", p.kp, 0.0, 10000.0),
+            ki3=self._cl_fval3("ki_f", p.ki, 0.0, 10000.0),
+            max_step3=self._cl_fval3("max_step_f", p.max_step, 0.1, 2000.0),
+            i_term_lim3=self._cl_fval3("i_term_lim", p.i_term_lim, 0.0, 1e6),
+            reverse_reset_n=self._cl_fval("reverse_reset_n", 0.0, 0.0, 10.0))
         trim, flags = wrist_tension_step(tp, self._tension_state, last[1],
                                          age_ms, self._cl_dt)
         ok, tau, n = self._force_tick_apply("张紧控制", p, trim, flags, last,
@@ -8684,7 +9793,9 @@ class ScopeWindow(QMainWindow):
         try:
             roll, pitch = self._c1_position_targets(self._wrist_pose_now() or (0.0, 0.0))
             v = {key: float(edit.text()) for key, edit in self._c1_position_edits.items()
-                 if key not in ("roll_tgt", "pitch_tgt")}
+                 if key not in ("roll_tgt", "pitch_tgt", "c1_pos_work_n")}
+            if not all(map(math.isfinite, v.values())):
+                return None
             gain_keys = ("pos_kp", "pos_ki", "c1_pos_kp", "c1_pos_ki")
             if not all(math.isfinite(v[key]) and v[key] >= 0.0 for key in gain_keys):
                 return None
@@ -8712,8 +9823,10 @@ class ScopeWindow(QMainWindow):
                 or not all(-90.0 <= a <= 90.0 for a in (roll, pitch))):
             return None
         target = v["c1_pos_target"]
-        f_min, f_max = v["c1_pos_min_n"], v["c1_pos_max_n"]
-        if not (0.0 < target < f_max and target >= f_min):
+        f_min, f_max, valid = self._effective_flimits()
+        if not valid:
+            return None
+        if not (0.0 < target <= f_max and target >= f_min):
             return None
         angles = WristControlParams()
         angles.kp, angles.ki, angles.kd = v["pos_kp"], v["pos_ki"], v["pos_kd"]
@@ -8738,33 +9851,23 @@ class ScopeWindow(QMainWindow):
 
     def _c1_position_feedback(self, f_max, return_cable=0):
         label = f"C{return_cable + 1}"
-        last = self._tension_last
-        fresh_s = STALE_MS / 1000.0
-        if last is None or not (0.0 <= time.monotonic() - last[0] <= fresh_s):
-            return None, None, f"{label} 张力无数据或已过期"
-        force = last[1][return_cable]
-        if not math.isfinite(force) or force < F_SENSOR_MIN_N:
-            return None, None, f"{label} 张力读数无效"
-        if force >= f_max:
-            return None, None, f"{label} 张力过载 {force:.2f} N（上限 {f_max:g} N）"
-
-        t0 = self.t0
-        if t0 is None:
-            return None, None, "没有磁编和电机实测位置"
-        names = ("enc_raw_16", "enc_raw_17", *(f"m{m}_abs" for m in MOTOR_FOR_CABLE))
-        samples = [self.channels[name].buf.last_sample() for name in names]
-        age_at = time.monotonic() - t0
-        for name, (sample_t, value) in zip(names, samples):
-            if not math.isfinite(value) or not (0.0 <= age_at - sample_t <= fresh_s):
-                return None, None, f"{name} 反馈无效或已过期"
-        return [int(value) for _, value in samples[2:]], last, None
+        fb = getattr(self._tick, "feedback", None) or self._capture_feedback()
+        issue = fb.tension_error()
+        if issue:
+            return None, None, issue
+        for i, force in enumerate(fb.tension[1]):
+            if force > f_max:
+                return None, None, f"C{i+1} 张力过载 {force:.2f} N（上限 {f_max:g} N）"
+        reason = fb.motor_error(MOTOR_FOR_CABLE) or fb.pose_error()
+        if reason:
+            return None, None, reason
+        return [int(v) for _, v in fb.motor], fb.tension, None
 
     def _c1_position_geometry(self, roll, pitch, return_cable=0):
-        dr, dp = self.wrist_calib.zero_offset_deg
-        model = wrist_eval(math.radians(MODEL_AXIS_SIGN[0] * roll + dr),
-                           math.radians(pitch_model_deg(pitch) + dp))
-        if not model.math_valid or not model.angle_in_range:
+        geo = self._force_geo(roll, pitch)
+        if geo is None:
             return None
+        model = geo[0]
         # 参与位置控制的两根绳必须能独立产生双轴修正。
         i, j = (i for i in range(len(MOTOR_FOR_CABLE)) if i != return_cable)
         a, b = model.r_m[ROLL][i], model.r_m[ROLL][j]
@@ -8799,29 +9902,29 @@ class ScopeWindow(QMainWindow):
         return prm
 
     def _check_cmd_authority(self) -> None:
-        """启动自检：`max_step × 频率` 是否超过伺服能力（饱和 → 振荡）。
-
-        力控输出是增量式，命令能力 = max_step[counts/拍] × (1/周期)[Hz]。
-        超过 `SERVO_MAX_COUNTS_PER_S` 时，PI 一旦要求满步长，伺服就跟不上，
-        执行器进入饱和/极限环（2026-11-20 现场事故的机理）。
-        **只提示，不改参数**——要不要降 max_step 由操作者决定。
-        """
+        """按历史 M27 的速度/误差比估计饱和风险，仅提示，不改变任何增益或限幅。"""
         if self._cl_mode == "c1_position":
             params = self._c1_position_params
             if params is None:
                 return
-            ms = max(params.c1.max_step, params.angles.max_step)
+            lead = max(params.c1.max_step, params.angles.max_step)
         else:
-            ms = self._cl_fval("max_step_f", 20.0, 0.1, 2000.0)
-        rate = 1.0 / max(1e-3, CL_LOOP_PERIOD_S)
-        cap = ms * rate
-        if cap > SERVO_MAX_COUNTS_PER_S * 1.05:
+            limits = self._cl_fval3("max_step_f", 20., .1, 2000.)
+            if not limits:
+                return
+            lead = max(limits)
+        speed = lead * SERVO_LEAD_GAIN_S
+        if speed > SERVO_MAX_COUNTS_PER_S:
             self._ctrl_status(
-                f"⚠ 命令能力 {cap:.0f} c/s > 伺服 {SERVO_MAX_COUNTS_PER_S:.0f} c/s"
-                f"（max_step={ms:g} × {rate:.0f}Hz）→ 若张力抖动，把 max_step 降到"
-                f" {SERVO_MAX_COUNTS_PER_S / rate:.0f}", log=False)
-            self._safety("CL_CMD_OVERCAP", cap_cps=round(cap, 1),
-                         max_step=ms, period_s=CL_LOOP_PERIOD_S)
+                f"⚠ 领先量 {lead:g} counts 按 M27 历史数据估算约 {speed:.0f} c/s，"
+                f"超过固件限速 {SERVO_MAX_COUNTS_PER_S:.0f} c/s，存在速度饱和风险", log=False)
+            self._safety("CL_CMD_OVERCAP", cap_cps=round(speed, 1),
+                         max_step=lead, gain_s=SERVO_LEAD_GAIN_S)
+
+    def _lead_values(self):
+        values = {k: w.text() for k, w in self.cl_edits.items()}
+        values["__lead"] = self.cl_lead_check.isChecked()
+        return values
 
     def _refresh_cl_param_cache(self) -> None:
         """GUI 线程每 50 ms 刷新一次闭环参数快照（工作线程只读快照）。
@@ -8832,26 +9935,78 @@ class ScopeWindow(QMainWindow):
         """
         if not self._in_gui_thread():
             return
-        # 仅连接观测台时采集线程也会计算实测力矩；紧绳恢复判定还会读取边界。
-        if not self.cl_enabled or self._cl_mode == "c1_position":
-            self._cl_snap = {k: self.cl_edits[k].text()
-                             for k in ("roll_tau_sign", "f_min", "fmax_f")}
-        if not self.cl_enabled:
-            self._cl_param_cache = None
-            self._c1_position_params = None
-            return
-        if self._cl_mode == "c1_position":
-            self._cl_snap["__record_on"] = self.cl_record_check.isChecked()
-            self._cl_param_cache = None
-            self._c1_position_params = self._read_c1_position_params()
-            return
-        # 控件状态快照：文本（给 _cl_fval 用）+ 勾选（给 _cl_tick 用）
-        self._cl_snap = {k: w.text() for k, w in self.cl_edits.items()}
-        self._cl_snap["__roll_on"] = self.cl_roll_check.isChecked()
-        self._cl_snap["__pitch_on"] = self.cl_pitch_check.isChecked()
-        self._cl_snap["__ff_on"] = self.cl_ff_check.isChecked()
-        self._cl_snap["__record_on"] = self.cl_record_check.isChecked()
-        self._cl_param_cache = self._read_cl_params()
+        snap = self._lead_values()
+        snap["__error"] = self._parameter_error(snap)
+        snap["__limits"] = self._tension_limits()
+        if snap["__limits"] is not None:
+            self._published_limits = snap["__limits"]
+        for key, widget in (("__roll_on", self.cl_roll_check), ("__pitch_on", self.cl_pitch_check),
+                            ("__ff_on", self.cl_ff_check), ("__record_on", self.cl_record_check),
+                            ("__auto", self.cl_auto_tune_check), ("__sine", self.cl_tension_sine_check),
+                            ("__mix_auto", self.cl_c1_auto_check), ("__mix_sine", self.cl_c1_sine_check)):
+            snap[key] = widget.isChecked()
+        snap["__c1"] = MappingProxyType({k: w.text() for k, w in self._c1_position_edits.items()})
+        snap["__guards"] = MappingProxyType(dict(self._tension_guard_saved))
+        self._cl_param_cache = self._c1_position_params = None
+        if self.cl_enabled and not snap["__error"]:
+            if self._cl_mode == "c1_position":
+                self._c1_position_params = self._read_c1_position_params()
+            else:
+                self._cl_param_cache = self._read_cl_params()
+        snap["__position"] = self._cl_param_cache
+        snap["__hybrid"] = self._c1_position_params
+        self._cl_snap = MappingProxyType(snap)
+        if self._experiment is not None:
+            settings = self._experiment_settings()
+            if settings != self._experiment_config:
+                changes = {k: v for k, v in settings.items() if self._experiment_config.get(k) != v}
+                self._experiment.event("PARAM_CHANGE", changes)
+                self._experiment_config = settings
+
+    def _snapshot(self):
+        return getattr(self._tick, "snap", self._cl_snap) or {}
+
+    def _parameter_error(self, values):
+        # 允许空白默认值，非空参数必须能完整解析，拒绝 NaN/Inf。
+        triples = {"kp_f", "ki_f", "kp_neg", "ki_neg", "i_term_lim", "sine_sign", "max_step_f"}
+        for k, text in values.items():
+            if k in ("__lead", "ff_response", "ff_speed", "ff_reserve"):
+                continue
+            if k in ("trim_sign", "t_tgt") or not text.strip():
+                continue
+            if self._cl_mode == "c1_position" and k != "fmax_f":
+                continue
+            parts = text.replace("−", "-").replace("，", ",").replace(";", ",").split(",")
+            try:
+                if len(parts) not in ((1, 3) if k in triples else (1,)) or not all(
+                        math.isfinite(float(x)) for x in parts):
+                    raise ValueError
+            except ValueError:
+                return f"闭环参数 {k} 非法"
+        if self._cl_mode in ("force", "impedance"):
+            try:
+                if not 0 <= float(values.get("ff_len", "").strip() or 0) <= 1:
+                    return "绳长前馈系数必须在 0 到 1 之间"
+                model = self._parse_lead_model(values)
+                if model is not None:
+                    steps = parse_per_cable(values["max_step_f"], 20., .1, 2000.)
+                    if steps and min(steps) < 1:
+                        return "协调前馈需要各缆步长上限至少为 1 count"
+            except (KeyError, ValueError):
+                return "协调前馈需有效的响应增益、带载速度和 PI 预留比例"
+        if self._cl_mode == "position" and self._cl_fval3("max_step_f", 20., .1, 2000.) is None:
+            return "位置逐缆限幅非法"
+        if self._cl_mode in ("force", "impedance", "tight", "tension"):
+            for k, lo, hi in (("kp_f", 0, 10000), ("ki_f", 0, 10000),
+                              ("i_term_lim", 0, 1e6), ("max_step_f", .1, 2000)):
+                if parse_per_cable(values[k], 1., lo, hi) is None:
+                    return f"逐缆参数 {k} 非法"
+            if self._force_trim_sign() is None:
+                return "电机方向标定无效"
+        if not self._effective_flimits()[2]:
+            return "张力阈值非法，需 0 ≤ 下限 < 张力上限 < 直停上限 ≤ 200 N"
+        return None
+
 
     # ---------- 混合模式的测试激励（正弦 / 自动调参，2026-11-26）----------
     # 为什么要单独一套：混合模式的被控量是「C1 单路张力 + 双轴角度」，与张力模式
@@ -8862,7 +10017,9 @@ class ScopeWindow(QMainWindow):
     def _c1_fval(self, key: str, default: float) -> float:
         """读「混合模式专用参数」某一框为 float（解析失败回默认）。"""
         try:
-            return float(self._c1_position_edits[key].text().strip() or default)
+            txt = (self._c1_position_edits[key].text() if self._in_gui_thread()
+                   else self._snapshot()["__c1"][key])
+            return float(txt.strip() or default)
         except (KeyError, AttributeError, TypeError, ValueError):
             return float(default)
 
@@ -8875,16 +10032,13 @@ class ScopeWindow(QMainWindow):
             · 序列跑完   → `(params, -2, "done", "", True)`（调用方决定下一轮/停环）
         只改**目标**，不动增益（增益在轮末由 `_c1_auto_next_round` 写回界面）。
         """
-        auto_on = (getattr(self, "cl_c1_auto_check", None) is not None
-                   and self.cl_c1_auto_check.isChecked())
-        sine_on = (getattr(self, "cl_c1_sine_check", None) is not None
-                   and self.cl_c1_sine_check.isChecked())
+        auto_on = self._cl_flag("__mix_auto", self.cl_c1_auto_check)
+        sine_on = self._cl_flag("__mix_sine", self.cl_c1_sine_check)
         if not (auto_on or sine_on):
             return params, self.MIX_STAGE_MANUAL, "", "", False
         from dataclasses import replace as _rp
 
-        c1_min = max(0.0, self._c1_fval("c1_pos_min_n", 0.2))
-        c1_max = max(c1_min + 0.1, self._c1_fval("c1_pos_max_n", 25.0))
+        c1_min, c1_max = params.c1.min_n, params.c1.max_n
         label = f"C{params.return_cable + 1}"
         if auto_on:
             if self._auto_t0_pc is None:
@@ -8998,7 +10152,7 @@ class ScopeWindow(QMainWindow):
         if rnd + 1 >= max_rounds:
             self._ctrl_status(f"⏹ 混合自动调参用完 {max_rounds} 轮", log=True)
             return False
-        self._ui_call(self._apply_c1_autotune_gains, new)
+        self._queue_gains(self._apply_c1_autotune_gains, new)
         self._c1_position_state.reset()
         self._c1_angle_state.reset()
         self._auto_t0_pc = None
@@ -9006,7 +10160,6 @@ class ScopeWindow(QMainWindow):
         self._auto_kind = ""
         self._auto_round = rnd + 1
         # 新一轮要重开记录文件（否则上一轮的 stage 会接在一起，指标串档）
-        self._sine_log_open()
         self._ctrl_status(
             f"🔁 混合自动调参进入第 {self._auto_round + 1}/{max_rounds} 轮（增益已更新）",
             log=False)
@@ -9014,10 +10167,17 @@ class ScopeWindow(QMainWindow):
 
     def _cl_tick_c1_position(self, roll: float, pitch: float) -> None:
         params = (self._read_c1_position_params() if self._in_gui_thread()
-                  else self._c1_position_params)
+                  else self._snapshot()["__hybrid"])
         calib = self.wrist_calib
         if params is None or calib is None:
             self._stop_closed_loop("混合模式：专用参数或标定无效")
+            return
+        # 2026-12-09：接回统一张力守卫。此前本分支在 `_cl_tick_body` 里**先 return**，
+        # 导致 C2/C3（两根角度绳）完全没有过载/松绳判定 —— 实测曾出现 C3 到 77.7 N
+        # （fmax=26）仍不停环。任一有效通道超直停值时首帧即 STOP。
+        # 停环由守卫内部完成；本拍检出过载时不下发（与另外三个力控模式同语义）。
+        tens_ev, _ = self._tension_guard(roll, pitch)
+        if self._cl_stop_request is not None or not self._check_tension(tens_ev) or self._gain_pending:
             return
         # 2026-11-26：混合正弦 / 自动调参只覆盖**目标**（增益在轮末写回界面）
         params, mix_stage, mix_kind, mix_note, mix_done = self._c1_test_override(params)
@@ -9031,13 +10191,14 @@ class ScopeWindow(QMainWindow):
         return_cable = params.return_cable
         return_label = f"C{return_cable + 1}"
         angle_cables = [i for i in range(len(MOTOR_FOR_CABLE)) if i != return_cable]
-        base, sample, reason = self._c1_position_feedback(params.c1.max_n, return_cable)
+        base, sample, reason = self._c1_position_feedback(self._force_fmax(), return_cable)
         if reason is not None:
             self._stop_closed_loop(f"混合模式：{reason}")
             return
         model = self._c1_position_geometry(roll, pitch, return_cable)
         if model is None:
-            self._stop_closed_loop("混合模式：姿态无效或两根角度绳无法独立控制双轴")
+            issue = self._force_geometry(roll, pitch)[1]
+            self._stop_closed_loop("混合模式：" + (issue or "两根角度绳无法独立控制双轴"))
             return
 
         # 2026-11-30：静力解算。用当前位姿的 R 把「复位绳目标张力」解成另外两绳的
@@ -9048,10 +10209,11 @@ class ScopeWindow(QMainWindow):
                                    return_cable=return_cable)
         c1_params = params.c1
         solve_limited = False
-        if params.solve_limit and solve is not None:
-            if not solve.feasible:
-                self._stop_closed_loop(f"混合模式：{solve.reason}")
-                return
+        if solve is None or not solve.feasible:
+            reason = "力臂矩阵奇异" if solve is None else solve.reason
+            self._stop_closed_loop(f"混合模式：{reason} [{params.c1.min_n:g}, {params.c1.max_n:g}] N")
+            return
+        if params.solve_limit:
             if solve.limited:
                 c1_params = replace(params.c1, target_n=solve.f1_target_n)
                 solve_limited = True
@@ -9069,6 +10231,7 @@ class ScopeWindow(QMainWindow):
         # 2026-11-26：把本拍**实际下发**的目标交给 GUI（`_update_tables` 60Hz 读它
         # 画目标曲线 + 更新大字）。没有这一行，混控开正弦时屏幕上目标线不动。
         self._c1_cmd_tgt = (roll_target, pitch_target, c1_params.target_n)
+        self._pose_command = (self._tick.feedback.now, *self._c1_cmd_tgt)
         sign = MODEL_AXIS_SIGN[0]
         angles = params.angles
         ff_gains = angles.ff_axis_gains
@@ -9077,7 +10240,8 @@ class ScopeWindow(QMainWindow):
             angles, calib, self._c1_angle_state,
             sign * roll, pitch_model_deg(pitch),
             sign * roll_target, pitch_model_deg(pitch_target), self._cl_dt,
-            feedforward=False, base_counts=base, chord_from_fb=any(ff_active))
+            feedforward=False, base_counts=base, chord_from_fb=any(ff_active),
+            measured_geometry=True)
         if outputs is None:
             self._stop_closed_loop("混合模式：双轴位置指令无效")
             return
@@ -9101,13 +10265,28 @@ class ScopeWindow(QMainWindow):
             step = outputs[i] - base[i]
             pos_limited |= abs(step) > angles.max_step
             targets[i] = base[i] + max(-angles.max_step, min(angles.max_step, step))
+        signs = self._force_trim_sign()
+        if signs is None:
+            self._stop_closed_loop("混合模式：缆绳标定方向无效")
+            return
+        for i, sign in enumerate(signs):
+            if self._blocked_pull(i, targets[i] - base[i], sign):
+                targets[i] = base[i]
+                if i == return_cable:
+                    self._c1_position_state.i_counts = min(0., self._c1_position_state.i_counts)
+                    self._c1_position_state.residual = 0.
+                else:
+                    pos_limited = True
         outs = {m: target for m, target in zip(MOTOR_FOR_CABLE, targets)
                 if m in self._cl_motor_on and target != self.targets.get(m)}
         sent = bool(outs) and self._send_motor_batch(outs)
+        if outs and not sent:
+            self._stop_closed_loop("混合模式指令发送失败")
+            return
         if sent:
             self.targets.update(outs)
 
-        now = time.monotonic()
+        now = time.perf_counter()
         rel = now - self.t0
         applied = [self.targets.get(m) for m in MOTOR_FOR_CABLE]
         for m, target in zip(MOTOR_FOR_CABLE, applied):
@@ -9120,14 +10299,15 @@ class ScopeWindow(QMainWindow):
         # 旧列继续表示物理 C1，角色相关的通用列另列。
         c1_fields = return_fields if return_cable == 0 else (math.nan,) * len(return_fields)
         shared_ff_gain = ff_gains[0] if ff_gains[0] == ff_gains[1] else math.nan
-        self._c1_diag_rows.append((
+        self._tick.diag = (
             rel, roll, pitch, roll_target, pitch_target, forces[0], c1_fields[0],
             *applied, *base, c1_fields[1], c1_fields[2],
             shared_ff_gain, c1_fields[3], flags, c1_fields[4], c1_fields[5],
             int(pos_limited) if return_cable == 0 else math.nan,
             force_age_ms if return_cable == 0 else math.nan, int(bool(sent)), *forces[1:],
             return_cable + 1, force, *return_fields, int(pos_limited), force_age_ms,
-            *(int(on) for on in ff_active), *ff_gains))
+            *(int(on) for on in ff_active), *ff_gains)
+        self._c1_diag_rows.append(self._tick.diag)
         # 2026-11-26：勾了「混合正弦 / 混合自动调参」时同步落盘（与张力模式
         # 共用同一个 CSV 写入器；多了末尾三列 roll_tgt_deg/pitch_tgt_deg/c1_tgt_n）。
         if mix_note and getattr(self, "_sine_log_fp", None) is not None:
@@ -9195,6 +10375,71 @@ class ScopeWindow(QMainWindow):
                 f"ROLL {roll:+.2f}→{roll_target:+.2f}°  "
                 f"PITCH {pitch:+.2f}→{pitch_target:+.2f}°{suffix}{solve_txt}{coup_txt}{mix_note}")
 
+    def _control_plot_time(self):
+        """目标曲线用实际控制拍时刻，不借用上次 GUI 排空队列的时间。"""
+        fb = getattr(self._tick, "feedback", None)
+        if fb is not None and self.t0 is not None:
+            return fb.now - self.t0
+        return self._latest_t or 0.
+
+    def _capture_feedback(self, *, control=False):
+        """同一拍的校验、计算与输出共享同一批实测数据。"""
+        live = getattr(self.rx_thread, "feedback", None)
+        if live is not None:
+            # 从未收齐或已经过期时仍返回这一会话的无效值，严禁回退到图表缓存。
+            return live.snapshot(self._tension_last, control=control)
+        # 无接收线程的离线回放兼容路径。
+        with self._feedback_lock:
+            t0 = self.t0 if self.t0 is not None else math.nan
+            def sample(name):
+                rel, value = self.channels[name].buf.last_sample()
+                return t0 + rel, value
+            encoder = tuple((*sample(f"enc_raw_{j}"), self._enc_filt_raw[j]) for j in (16, 17))
+            motor = tuple(sample(f"m{m}_abs") for m in MOTOR_FOR_CABLE)
+            last = self._tension_last
+            return Feedback(time.perf_counter(), encoder, motor,
+                            (last[0], tuple(last[1])) if last is not None else None,
+                            self._status_rx_at, MappingProxyType(dict(self.status_info)),
+                            tuple(self.last_servo_abs_all or ()),
+                            tuple(sample(f"m{m}_speed") for m in MOTOR_FOR_CABLE))
+
+    def _feedback_error(self, fb, motors, expected_mask=None):
+        reason = fb.motor_error(motors, expected_mask) or fb.pose_error()
+        if reason:
+            return reason
+        if expected_mask is not None:
+            reason = self._generation_guard.check(fb.status, fb.now)
+            if reason:
+                return reason
+        if self._in_gui_thread():
+            return self._parameter_error(self._lead_values())
+        return self._snapshot().get("__error", "未生成参数快照")
+
+    def _show_position_warning(self, missing):
+        active = self.cl_enabled and self._cl_mode == "position" and missing
+        if active != getattr(self, "_position_warning", False):
+            self._position_warning = active
+            self.cl_tension_warning.setVisible(active)
+            self._safety("POSITION_TENSION_WARNING", active=int(active))
+
+    def _check_tension(self, ev):
+        issue = self._tick.feedback.tension_error()
+        if ev is not None and ev.flags & TENSION_OVERLOAD:
+            return False
+        if self._cl_mode == "position":
+            missing = bool(issue or ev is None or ev.flags & TENSION_STALE)
+            if missing != getattr(self, "_position_warning", False):
+                self._ui_call(self._show_position_warning, missing)
+            return True
+        if issue or ev is None or ev.flags & TENSION_STALE:
+            self._stop_closed_loop(issue or "张力反馈无效或过期")
+            return False
+        return True
+
+    def _control_tension(self):
+        fb = getattr(self._tick, "feedback", None)
+        return fb.tension if fb is not None else self._tension_last
+
     def _cl_tick(self) -> None:
         """100Hz：读 J16/J17 -> 控制律（wrist_control_law）-> M27-29。
 
@@ -9221,7 +10466,7 @@ class ScopeWindow(QMainWindow):
             if dts is None:
                 dts = self._cl_dt_hist = deque(maxlen=100)
             if prev is not None:
-                dts.append(self._cl_dt)
+                dts.append(now_pc - prev)  # 统计用真实间隔，积分仍用受限 dt
             if self._cl_beat % 100 == 0 and len(dts) >= 20:
                 arr = list(dts)
                 mean = sum(arr) / len(arr)
@@ -9235,9 +10480,29 @@ class ScopeWindow(QMainWindow):
         except Exception:
             pass
         t_tick0 = time.perf_counter()
+        experiment = self._experiment
         try:
-            self._cl_tick_body()
+            self._tick.snap = self._cl_snap
+            self._tick.feedback = self._capture_feedback(control=True)
+            self._cl_abs_seq = self._tick.feedback.abs_seq
+            sample = self._tick.feedback.tension
+            if not (sample and 0 <= self._tick.feedback.now - sample[0] <= STALE_MS / 1000
+                    and self._trip_if_over(sample, self._tension_limits())):
+                self._run_control_step()
+            if self._cl_mode in ("force", "impedance") and not getattr(self._tick, "recorded", False):
+                self._record_rejected_force_tick()
+            self._last_tick_at = time.monotonic()
         finally:
+            fb = getattr(self._tick, "feedback", None)
+            if experiment is not None and fb is not None:
+                row = getattr(self._tick, "diag", None)
+                commands = tuple(self.targets.get(m) for m in SERVO_TARGETS) if row else (None,) * 3
+                ticket = getattr(self._tick, "ticket", None)
+                experiment.put("control", fb.now, (
+                    fb, self._cl_beat, self._cl_dt * 1000, self._cl_stop_request is not None,
+                    row, getattr(self._tick, "force_targets", (None,) * 3), commands,
+                    getattr(ticket, "record", None)))
+            self._tick.__dict__.clear()
             cost = (time.perf_counter() - t_tick0) * 1000.0
             self._cl_cost_ms = cost
             if self._cl_beat % 100 == 0:
@@ -9246,13 +10511,59 @@ class ScopeWindow(QMainWindow):
                 except Exception:
                     pass
 
+    def _run_control_step(self):
+        # 串口线程成功写完整帧后才提交张力积分。重复目标沿用已有的发送凭证。
+        if self._cl_mode == "c1_position":
+            state = self._c1_position_state
+            pending = self._last_ticket
+            if pending is not None and pending[0].is_set():
+                _, state.i_counts, state.residual = pending
+                self._last_ticket = None
+            before = state.i_counts, state.residual
+            self._cl_tick_body()
+            ticket = getattr(self._tick, "ticket", None)
+            if ticket is not None:
+                self._last_ticket = (ticket, state.i_counts, state.residual)
+            if self._cl_stop_request is not None or self._last_ticket is not None:
+                state.i_counts, state.residual = before
+            return
+        if self._cl_mode not in ("force", "impedance", "tight", "tension"):
+            self._cl_tick_body()
+            return
+        state = self._force_state if self._cl_mode in ("force", "impedance") else self._tension_state
+        pending = self._last_ticket
+        if pending is not None and pending[0].is_set():
+            (_, state.integ, state.resid, state.e_side,
+             self._tau_trim, self._ff_len_ref) = pending
+            self._last_ticket = None
+        before = (state.integ[:], state.resid[:], state.e_side[:],
+                  self._tau_trim[:], self._ff_len_ref)
+        self._cl_tick_body()
+        ticket = getattr(self._tick, "ticket", None)
+        if ticket is not None:
+            self._last_ticket = (ticket, state.integ, state.resid, state.e_side,
+                                 self._tau_trim, self._ff_len_ref)
+        if self._cl_stop_request is not None or self._last_ticket is not None:
+            (state.integ, state.resid, state.e_side,
+             self._tau_trim, self._ff_len_ref) = before
+            if self._cl_mode in ("impedance", "force"):
+                for i, on in enumerate(self._torque_axes()):
+                    if not on:
+                        self._tau_trim[i] = 0.
+
     def _cl_tick_body(self) -> None:
         """`_cl_tick` 的实体（把计时外壳与逻辑分开，见上面的节拍自检说明）。"""
         if not self.armed or not self.connected:
             self._stop_closed_loop("连接/使能丢失")
             return
-        raw16 = self._enc_filt_raw[16]
-        raw17 = self._enc_filt_raw[17]
+        fb = self._tick.feedback
+        reason = self._feedback_error(fb, self._cl_motor_on, self._cl_active_mask)
+        if reason:
+            self._stop_closed_loop(reason)
+            return
+        if self._cl_stop_request is not None:
+            return
+        raw16, raw17 = (sample[2] for sample in fb.encoder)
         if raw16 is None or raw17 is None:
             self._stop_closed_loop("磁编无数据")
             return
@@ -9268,7 +10579,7 @@ class ScopeWindow(QMainWindow):
         # 参数来自 GUI 侧每 50 ms 拍一次的**快照**（`_refresh_cl_param_cache`）。
         # 2026-11-20：不再在工作线程里读控件（Qt 规定控件只在 GUI 线程碰），
         # 也省掉每拍 13 次「字符串→float」解析。
-        prm = self._cl_param_cache
+        prm = self._cl_param_cache if self._in_gui_thread() else self._snapshot()["__position"]
         if prm is None and self._in_gui_thread():
             # 直接调用（测试/单步）时没有 GUI 定时快照 → 当场生成一份
             prm = self._cl_param_cache = self._read_cl_params()
@@ -9287,6 +10598,16 @@ class ScopeWindow(QMainWindow):
             self._record_calib_row(roll, pitch)
 
         tens_ev, tens_txt = self._tension_guard(roll, pitch)
+        if self._cl_stop_request is not None or not self._check_tension(tens_ev) or self._gain_pending:
+            return
+        if self._entry_ticket is not None:
+            if not self._entry_ticket.is_set():
+                # 运动队列为最新帧覆盖。首帧必须写出才允许第二拍接管。
+                if (self._entry_ticket.record.result < 0 or
+                        time.perf_counter() - self._entry_ticket.record.queued > POSE_MAX_S):
+                    self._stop_closed_loop("启动保持帧未写出")
+                return
+            self._entry_ticket = None
         tens_note = ""
         if tens_ev is not None:
             if tens_ev.flags & TENSION_STALE:
@@ -9320,11 +10641,10 @@ class ScopeWindow(QMainWindow):
             self._stop_closed_loop("位置模式：缺少 k/R 换算参数（标定对象被清空）")
             return
         # 位置环结构（2026-11-23）：**可开关的绳长前馈 + PI，目标每拍限幅**。
-        #   ① 前馈：k·[l(θ*) − l(θ_now)]（`chord_from_fb`，当前**关闭**，用户在调 PID）
+        #   ① 前馈：k·[l(θ*) − l(θ_now)]，由位置模式前馈开关控制
         #   ② PI  ：J·δθ（δθ = kp·e + ki∫e + kd·…），关节角域
         #   ③ 目标：(1)+(2) 算出的"本拍应走多少"，叠加到**本拍实测**上
         #   ④ 限幅：每拍步长最多 ±max_step_f
-        # 调完 PID 想恢复前馈：把下面 chord_from_fb 改回 True。
         base = [self._motor_pos_now(m) for m in SERVO_TARGETS]
         # UI/硬件角 → 模型角（2026-11-19）：location 环 roll 方向与模型相反，
         # 统一在这里换算，law 仍是纯模型函数（见 wrist_control_law.MODEL_AXIS_SIGN）。
@@ -9339,31 +10659,45 @@ class ScopeWindow(QMainWindow):
             chord_from_fb=self._cl_flag("__ff_on", self.cl_ff_check),  # 前馈总开关
             roll_enabled=self._cl_flag("__roll_on", self.cl_roll_check),
             pitch_enabled=self._cl_flag("__pitch_on", self.cl_pitch_check))
-        max_step = max(1, int(round(prm.max_step)))
+        limits = self._cl_fval3("max_step_f", prm.max_step, .1, 2000.)
+        if limits is None:
+            self._stop_closed_loop("位置逐缆限幅非法")
+            return
+        if outputs is None:
+            self._stop_closed_loop(f"位置控制计算失败 flags={flags}")
+            return
         if outputs is not None:
-            now_rel = self._latest_t if self._latest_t is not None else 0.0
+            self._pose_command = (fb.now, roll_tgt, pitch_tgt, None)
+            now_rel = self._control_plot_time()
             # **限幅加在“本拍走多少”上**（2026-11-23 现场：实测不动时目标一直
             # 累加）。step = out − 本拍实测，clamp 到 ±max_step 后再加回实测：
             #   · 实测不动 → step 恒定 → 目标恒定（不再每拍 +max_step 累加）；
             #   · 实测在走 → 目标跟着实测走，每拍最多领先 max_step。
             raw = {}
+            signs = self._force_trim_sign()
+            if signs is None:
+                self._stop_closed_loop("位置模式：缆绳标定方向无效")
+                return
             for i, (m, out) in enumerate(zip(SERVO_TARGETS, outputs)):
                 if m not in self._cl_motor_on:      # 未勾选的缆不推曲线/不下发
                     continue
+                max_step = max(1, int(round(limits[i])))
                 step = max(-max_step, min(max_step, out - base[i]))
-                raw[m] = base[i] + step
+                raw[m] = base[i] if self._blocked_pull(i, step, signs[i]) else base[i] + step
             # 变更抑制（逐绳开关已在上面的循环里做过）。
             # 2026-12-04：删掉第二道「相对**上一帧目标**的 slew 限幅」——
             #   · 它和上面那道「相对**本拍实测**的领先量」夹的是同一个量，
-            #     后者才是舵机真正看到的语义（v ≈ 13.35 × 领先量）；
+            #     后者才是舵机真正看到的语义（v ≈ SERVO_LEAD_GAIN_S × 领先量）；
             #   · 它用 `int()` 截断：`max_step_f` 填 0.5 → slew=0 →
             #     目标永不更新 = **静默不动**（上面那道用 round+max(1) 兜底）；
             #   · 中途把 max_step_f 从 500 改到 20 时，它要从旧目标 slee 好几拍
             #     才追得回来（下面起环对齐 targets 的补丁就是在填这个坑）。
             outs = {m: v for m, v in raw.items() if v != self.targets.get(m)}
             if self._send_motor_batch(outs):
-                for m, out in outs.items():
-                    self.targets[m] = out
+                self.targets.update(outs)
+            elif outs:
+                self._stop_closed_loop("位置指令发送失败")
+                return
             # 曲线记**实际下发**的目标（限幅后），与力控模式的 m_tgt 口径一致。
             # 以前记的是律的原始绝对目标：限幅生效时曲线会"跳一下就不动"，
             # 跟真正下发的阶梯对不上（2026-11-23 修）。
@@ -9382,13 +10716,15 @@ class ScopeWindow(QMainWindow):
                              tgt_ang=(round(roll_tgt, 2), round(pitch_tgt, 2)),
                              flags=int(flags))
             # 位置模式诊断（20 Hz）：给「🔬 诊断 CSV」用，调 PID 时看响应
-            if getattr(self, "_cl_tick_count", 0) % 5 == 0:
-                self._pos_diag_rows.append((
+            manual = getattr(self, "_cl_tick_count", 0) % 5 == 0
+            if manual or self._experiment is not None:
+                self._tick.diag = (
                     now_rel, roll, pitch, roll_tgt, pitch_tgt,
                     self.targets.get(27), self.targets.get(28), self.targets.get(29),
                     self._motor_pos_now(27), self._motor_pos_now(28),
-                    self._motor_pos_now(29)))
-        # outputs=None（非有限/几何无效/基准缺失）：保持上一目标不发送，本拍跳过
+                    self._motor_pos_now(29))
+                if manual:
+                    self._pos_diag_rows.append(self._tick.diag)
         self._cl_tick_count = getattr(self, "_cl_tick_count", 0) + 1
         if self._cl_tick_count % 6 == 0:
             warns = "".join(name for bit, name in CL_FLAG_NAMES if flags & bit)
@@ -9400,6 +10736,8 @@ class ScopeWindow(QMainWindow):
             only = ("" if both else
                     (" [仅ROLL环]" if r_on else
                      (" [仅PITCH环]" if p_on else " [两轴均关：不动]")))
+            if self._tick.feedback.tension_error():
+                tens_note = "  ⚠ 张力保护不完整，位置模式降级运行"
             self._cl_status_set(
                 f"{self._pos_loop_name()} {state}  "
                 f"ROLL {roll:+6.2f}→{roll_tgt:+6.2f}°  "
@@ -9460,6 +10798,9 @@ class ScopeWindow(QMainWindow):
         if missing:
             return (f"⛔ 一键松绳：P4 活动域不含 {self._motor_list_text(missing)}"
                     f"——先停止并重新「使能直控」重建活动域后再松绳")
+        for m in motors:
+            if self.targets.get(m) is None and not math.isfinite(self.channels[f"m{m}_abs"].buf.last()):
+                return f"一键松绳：M{m} 缺少实测位置"
         if not any(m in MOTOR_FOR_CABLE for m in motors):
             return "一键松绳：勾选的绳都不在 M27-29 映射内"
         return None
@@ -9566,12 +10907,12 @@ class ScopeWindow(QMainWindow):
         if self.cl_enabled:
             return "一键紧绳：闭环运行中，先停止闭环", ctx
         last = self._tension_last
-        if last is None or time.monotonic() - last[0] > 0.5:
+        if last is None or not 0 <= time.perf_counter() - last[0] <= STALE_MS / 1000:
             return "一键紧绳：无新鲜张力数据（先连观测台张力串口）", ctx
         # REVIEW P1-1：当前已过载/NaN 直接拒——否则事务成功后第一拍守卫停环，
         # 模式/参数已被改（成功即会话开始不回滚），留下脏状态。
         _fmn, _fmx, _ok = self._effective_flimits()
-        if not _ok or any(not math.isfinite(v) or v > _fmx for v in last[1]):
+        if not _ok or any(not math.isfinite(v) or v < F_SENSOR_MIN_N or v > _fmx for v in last[1]):
             return "一键紧绳：当前张力已过载/非法，先松绳再恢复", ctx
         unchecked = [m for m in SERVO_TARGETS if not self._motor_enabled(m)]
         if unchecked:
@@ -9579,14 +10920,10 @@ class ScopeWindow(QMainWindow):
         pose = self._wrist_pose_now()
         if pose is None:
             return "一键紧绳：无位姿（J16/J17 未归零或无数据）", ctx
-        geo = self._force_geo(pose[0], pose[1])
-        if geo is None:
-            return "一键紧绳：该位姿 R(q) 无效", ctx
+        geo, issue = self._force_geometry(*pose)
+        if issue:
+            return f"一键紧绳：{issue}", ctx
         out_model, nd = geo
-        if nd is None or any(v <= 0.0 for v in nd):
-            return "一键紧绳：该位姿无全正 n̂（张紧不可定义）", ctx
-        if not out_model.angle_in_range:
-            return "一键紧绳：位姿超出模型行程，先回中", ctx
         fmin_eff, fmax_eff, ok = self._effective_flimits()
         if not ok:
             return "一键紧绳：阈值非法（需 fmin<fmax）", ctx
@@ -9720,31 +11057,67 @@ class ScopeWindow(QMainWindow):
         self._ctrl_status(note)
 
     def _on_stop(self) -> None:
-        """急停：**先**抢占式下发 STOP，再做记账。
+        self._request_estop("急停")
 
-        2026-11-03 事故复盘发现：旧顺序先 _stop_closed_loop（可能同步写标定
-        CSV）再 send(STOP)，而 STOP 与普通运动指令共用 FIFO，最坏要等约 300ms。
-        现在顺序改为：清空待发运动帧 → 抢占通道发 STOP → 再停表/记账。
-        """
-        dropped = 0
-        stop_in_fifo = False
-        if self.connected and self.rx_thread is not None:
-            drop = getattr(self.rx_thread, "drop_pending_tx", None)
-            if callable(drop):
-                dropped = drop()
-            try:
-                self.rx_thread.send(build_stop_cmd(), priority=True)
-            except TypeError:
-                # 兼容不支持 priority 的旧实现/测试替身；急停路径绝不允许抛异常
-                self.rx_thread.send(build_stop_cmd())
-                stop_in_fifo = True
-        self._cancel_direct_motion("急停", discard_tx=not stop_in_fifo)
-        self.estop_latched = True
-        self._set_arm_light()
-        self._safety("ESTOP", dropped_tx=dropped)
-        self._ctrl_status(
-            f"⛔ 已发送 STOP（抢占下发，丢弃 {dropped} 帧待发指令）："
-            f"固件关闭舵机力矩，腕部会松开/下垂")
+    def _trip_if_over(self, sample, limits):
+        """张力到达时检查每一帧，另在控制快照复查。先停，再交给界面记账。"""
+        if limits is None or sample is None:
+            return False
+        stamp, forces = sample
+        over = limits.exceeded(forces)
+        if not over:
+            return False
+        cables = "、".join(f"C{i+1}={forces[i]:.3f}N" for i in over)
+        self._request_estop(f"张力过载 {cables} > 直停上限 {limits.stop:g}N",
+                            trip=limits, stamp=stamp)
+        return True
+
+    def _request_estop(self, reason, *, trip=None, stamp=None):
+        """锁定本机运动权限后抢占入队。允许人工再次尝试 STOP，禁止自动恢复。"""
+        with self._stop_lock:
+            if trip is not None and self._lease_blocked and self._protect_trip is not None:
+                return
+            if trip is not None:
+                self._protect_trip = trip
+            if self._stop_pending:
+                return
+            self._stop_pending = self._lease_blocked = self.estop_latched = True
+            self._estop_at = time.perf_counter()
+            self._cl_stop_request = reason
+            self._pending_hold = None
+            rx = self.rx_thread
+            ok, dropped = False, 0
+            if self.connected and rx is not None:
+                if hasattr(rx, "emergency_stop"):
+                    ok, dropped = rx.emergency_stop()
+                else:
+                    if hasattr(rx, "drop_pending_tx"):
+                        dropped = rx.drop_pending_tx()
+                    try:
+                        ok = rx.send(build_stop_cmd(), priority=True)
+                    except TypeError:
+                        ok = rx.send(build_stop_cmd())
+            fields = dict(reason=reason, hold=False, queued=bool(ok), dropped_tx=dropped,
+                          requested_s=self._estop_at, tension_rx_s=stamp)
+            recording = self._experiment
+            if recording is not None:
+                recording.event("STOP_REQUEST", fields)
+        self._ui_call(self._finish_estop, fields)
+
+    def _finish_estop(self, fields):
+        reason = fields["reason"]
+        try:
+            self._cancel_direct_motion(reason, discard_tx=False)
+            self._set_arm_light()
+            self._safety("ESTOP", **fields)
+            state = "已排队" if fields["queued"] else "未入队，请检查连接并使用现场急停"
+            if fields["queued"] and getattr(self.rx_thread, "stop_written_at", 0.) >= fields["requested_s"]:
+                state = "已写出"
+                if self._stop_ack and self._stop_ack[0] >= fields["requested_s"]:
+                    state = self._stop_ack[1]
+            self._ctrl_status(f"⛔ {reason}，STOP {state}，断力矩未确认，注意腕部下垂。已锁定，需手动重新使能")
+        finally:
+            self._stop_pending = False
 
     def _toggle_servo_info_window(self) -> None:
         """打开/关闭舵机信息窗（2026-11-20）。"""
@@ -9857,6 +11230,8 @@ class ScopeWindow(QMainWindow):
             return
         self.rt_window = RTensionWindow(self)
         self.rt_window.show()
+        if self._tension_sensor is not None and hasattr(self._tension_sensor, "received_at"):
+            self._tension_status_refresh()
         self._apply_run_prio()   # 闭环运行中打开 → 直接按当前档位起（勾了运行优先就是 30Hz）
 
     def _run_prio(self) -> bool:
@@ -9885,15 +11260,28 @@ class ScopeWindow(QMainWindow):
         self._plot_gate = 0
 
     def _toggle_pause(self) -> None:
-        self.plot_frozen = not self.plot_frozen
+        self._hide_hover()
+        if not self.plot_frozen:
+            if not any(t.size for t, _, _ in self._hover_series.values()):
+                self._update_plot()
+            self._freeze_plot_data()
+            self.plot_frozen = True
+        else:
+            self.plot_frozen = False
+            self._paused_data.clear()
+            self._y_follow_at = 0.
         self.pause_btn.setText("恢复曲线" if self.plot_frozen else "暂停曲线")
         self.paused_text.setVisible(self.plot_frozen)
+        self._pause_readout.setVisible(self.plot_frozen)
+        self.legend.setVisible(not self.plot_frozen)
+        self._update_plot()
 
     def _clear_buffers(self) -> None:
         """「清空」：清曲线数据 + 清双击加的标记线（2026-11-24 用户定案）。"""
         for ch in self.channels.values():
             ch.buf.clear()
         self._clear_h_markers()
+        self._reset_plot_snapshot()
         self._update_plot()
 
     # ---------- 表格 ----------
@@ -9904,11 +11292,7 @@ class ScopeWindow(QMainWindow):
         滤波输出与下游角度差全程连续。角度消费端用 _enc_filt_raw——解绕后
         数值可能暂时超出 0..16383，_axis_deg/_angle_delta 的 mod 折回是正确
         的；raw 曲线/表格用通道原值，不受影响。"""
-        if math.isfinite(raw):
-            prev = self._enc_filt_raw.get(j)
-            if prev is not None:
-                raw = unwrap_counts(raw, prev)
-        self._enc_filt_raw[j] = self._axis_filter[j].update(raw)
+        self._enc_filt_raw[j] = filter_axis(self._axis_filter[j], self._enc_filt_raw.get(j), raw)
 
     @staticmethod
     def _enc_deg(raw: float) -> float:
@@ -9926,6 +11310,8 @@ class ScopeWindow(QMainWindow):
         return (cur - base + 180.0) % 360.0 - 180.0
 
     def _update_tables(self) -> None:
+        if self.isMinimized():
+            return
         self._table_frames = getattr(self, "_table_frames", 0) + 1
         enc_online = self.status_info.get("encoder_online", 0)
         grey = QColor(AT.T("muted"))
@@ -9959,11 +11345,6 @@ class ScopeWindow(QMainWindow):
                 fg = white if online else grey
                 for c in range(4):
                     self.enc_table.item(j, c).setForeground(fg)
-        # 张力链路状态 ~1Hz 刷新（60Hz 表格定时器里每 60 帧一次）
-        self._tension_ui_count = getattr(self, "_tension_ui_count", 0) + 1
-        if (self._tension_sensor is not None
-                and self._tension_ui_count % 30 == 0):
-            self._tension_status_refresh()
         self._refresh_table_visibility()
 
     def _refresh_table_visibility(self) -> None:
@@ -9983,7 +11364,9 @@ class ScopeWindow(QMainWindow):
             self._update_motor_info(m)
 
         if hasattr(self, "cl_roll_now") and hasattr(self, "cl_pitch_now"):
-            pose = self._wrist_pose_now()
+            live = getattr(self.rx_thread, "feedback", None)
+            fb = self._capture_feedback() if live is not None else None
+            pose = self._wrist_pose_now(fb)
             if self._cl_mode == "c1_position":
                 try:
                     r_tgt, p_tgt = self._c1_position_targets(pose or (0.0, 0.0))
@@ -10000,6 +11383,9 @@ class ScopeWindow(QMainWindow):
             if (self._cl_mode == "c1_position" and self.cl_enabled
                     and _cmd is not None):
                 r_tgt, p_tgt = _cmd[0], _cmd[1]
+            command = self._pose_command if self.cl_enabled else None
+            if command is not None:
+                _, r_tgt, p_tgt, _ = command
             if pose is not None:
                 # 位置模式只显示角度：目标角 vs 当前角。
                 # （不再换算/显示"目标编码器值"：那是 raw 口径，pitch 的
@@ -10008,22 +11394,24 @@ class ScopeWindow(QMainWindow):
                     f"ROLL  {pose[0]:+6.2f}°→{r_tgt:+6.2f}°")
                 self.cl_pitch_now.setText(
                     f"PITCH {pose[1]:+6.2f}°→{p_tgt:+6.2f}°")
-            # 位姿曲线：当前角 + 目标角（位置环调参用，和 POS_TICK/诊断 CSV 对齐）
+            # 实测曲线使用同一帧的磁编时间。闭环目标使用控制拍时间，GUI 不重复造样本。
             rel = self._latest_t
-            if pose is not None and rel is not None:
-                self.channels["pose_roll"].buf.append(rel, pose[0])
-                self.channels["pose_pitch"].buf.append(rel, pose[1])
-                self.channels["pose_roll_tgt"].buf.append(rel, r_tgt)
-                self.channels["pose_pitch_tgt"].buf.append(rel, p_tgt)
-                # 2026-11-26：混合模式还要把 **C1 张力目标** 推上曲线。
-                # 张力/力控模式由 `_force_tick_apply` 里的 `_push_tension_tgt_curves`
-                # 负责；混合模式不走那条链，所以原来 `tension_f1_tgt` 从来没被写过
-                # （实测计数恒为 0）。
-                if (self._cl_mode == "c1_position" and self.cl_enabled
-                        and _cmd is not None):
-                    ch = self.channels.get(f"tension_f{self._hybrid_return_index + 1}_tgt")
-                    if ch is not None and math.isfinite(_cmd[2]):
-                        ch.buf.append(rel, float(_cmd[2]))
+            if fb is not None and self.t0 is not None:
+                rel = min(x[0] for x in fb.encoder) - self.t0
+            if pose is not None and rel is not None and math.isfinite(rel):
+                def append_new(name, stamp, value):
+                    buf = self.channels[name].buf
+                    if buf.last_sample() != (stamp, value):
+                        buf.append(stamp, value)
+                append_new("pose_roll", rel, pose[0])
+                append_new("pose_pitch", rel, pose[1])
+                target_at = command[0] - self.t0 if command and self.t0 is not None else rel
+                append_new("pose_roll_tgt", target_at, r_tgt)
+                append_new("pose_pitch_tgt", target_at, p_tgt)
+                if self._cl_mode == "c1_position" and self.cl_enabled and _cmd is not None:
+                    force = command[3] if command else _cmd[2]
+                    if math.isfinite(force):
+                        append_new(f"tension_f{self._hybrid_return_index + 1}_tgt", target_at, force)
         roll_raw = self._enc_filt_raw[16]
         pitch_raw = self._enc_filt_raw[17]
         for axis, j, big, detail in (
@@ -10069,18 +11457,55 @@ class ScopeWindow(QMainWindow):
                 self.channels[f"m{m}_volt"].buf.last(),
                 self.channels[f"m{m}_temp"].buf.last(),
             ]
-            for c, v in enumerate(vals):
-                self.servo_table.item(r, c + 1).setText("-" if math.isnan(v) else f"{v:.2f}")
-            self.servo_table.item(r, 10).setText("● 在线" if servo_online >> m & 1 else "○ 离线")
+            texts = ["-" if math.isnan(v) else f"{v:.2f}" for v in vals]
+            texts.append("● 在线" if servo_online >> m & 1 else "○ 离线")
+            for c, text in enumerate(texts, 1):
+                cell = self.servo_table.item(r, c)
+                if cell.text() != text:
+                    cell.setText(text)
 
     def _update_status(self) -> None:
+        live = getattr(self.rx_thread, "feedback", None)
+        # 使用独立的 1 秒定时器。主窗最小化、仅打开张力口时仍显示链路状态。
+        sensor = self._tension_sensor
+        stats = getattr(sensor, "link_stats", dict)()
+        if sensor is not None and self.tension_status is not None and hasattr(sensor, "received_at"):
+            self._tension_status_refresh(stats)
+        if self.connected and live is not None:
+            r = self._link_rates = live.report()
+            r.update(stats)
+            r.update(plot_changes=self._plot_changes, first_plot_change_s=self._plot_change_s,
+                     plot_lines=sum(ch.curve is not None for ch in self.channels.values()),
+                     plot_paused=int(self.plot_frozen),
+                     plot_hz=round(getattr(self, "_plot_frames", 0) / max(.001, r["span_s"]), 1))
+            self._plot_changes = 0
+            self._plot_change_s = None
+            age = (f"{r['ctrl_abs_max_ms']:.1f} ms" if r["control_hz"] and r["abs_age_ms"] is not None
+                   else "—")
+            self.rate_label.setText(
+                f"ABS {r['abs_hz']:.0f} 帧/s · {r['abs_batch_hz']:.0f} 批/s  |  "
+                f"计算 {r['control_hz']:.0f} Hz · 新位置 {r['used_abs_hz']:.0f} Hz  |  "
+                f"运动写出 {r['motion_tx_hz']:.0f} Hz  |  位置最旧 {age}"
+                f"  |  图 {r['plot_hz']:.0f} fps")
+            self.rate_label.setToolTip(
+                f"统计窗口 {r['span_s']:.2f} s，刷新率按实际经过时间计算\n"
+                f"主图 {r['plot_lines']} 条曲线，勾选变动 {r['plot_changes']} 次，"
+                f"绘制均时 {getattr(self.plot, 'paint_ema_ms', 0.):.1f} ms\n"
+                f"控制采纳新磁编 {r['used_enc_hz']:.1f} Hz，新张力 {r['used_tension_hz']:.1f} Hz\n"
+                f"磁编 {r['enc_hz']:.1f} Hz，ABS 最长批间隔 {r['abs_gap_max_ms']} ms\n"
+                f"串口读 / 写最长 {r['read_max_ms']} / {r['write_max_ms']} ms，"
+                f"运动指令最长排队 {r['tx_wait_max_ms']} ms\n"
+                f"绘图队列峰值 {r['rx_q_max']}，ABS 到界面最长 {r['gui_abs_max_ms']} ms\n"
+                "新位置按控制拍采用的新 ABS 帧计数。运动写出只计成功写入串口的闭环运动帧。")
+            self._safety("LINK_RATE", **r)
         self._plot_fps_last = getattr(self, "_plot_frames", 0)
         self._plot_frames = 0          # FPS 计数每秒归零（状态栏显示上一秒值）
         if self.t0 is not None:
-            cutoff = (time.monotonic() - self.t0) - 2.0
+            cutoff = (time.perf_counter() - self.t0) - 2.0
             for dq in self.rate_counters.values():
                 while dq and dq[0] < cutoff:
                     dq.popleft()
+        if self.connected and live is None and self.t0 is not None:
             names = {"enc_raw": "磁编raw", "enc_mapped": "映射", "servo_abs": "ABS",
                      "servo_raw": "单圈", "servo_telem": "遥测"}
             # 🖥fps + paint 用时 + 每像素点数：帧率掉没掉、还差多少预算，一眼可见
@@ -10098,7 +11523,7 @@ class ScopeWindow(QMainWindow):
         srv_on = sum(1 for m in SERVO_TARGETS if self.status_info.get("servo_online", 0) >> m & 1)
         can = self.status_info.get("can_online", 0)
         conn = f"{self.port_combo.currentText().strip()} " if self.connected else ""
-        shield = "" if self._safety_on() else "⚠安全保护关闭 | "
+        shield = "⛔ 保护锁定 | " if self._lease_blocked else ""
         self.status_label.setText(
             f"{shield}{conn}状态 {state_txt}{mode_txt} | CAN {'在线' if can else '离线'} | "
             f"磁编在线 {enc_on}/21 | M27-29 在线 {srv_on}/3")
@@ -10161,13 +11586,14 @@ class ScopeWindow(QMainWindow):
             "enc_hz": int(len(self.rate_counters["enc_raw"]) / 2),
             "telem_hz": int(len(self.rate_counters["servo_telem"]) / 2),
             "tension_age_ms": (None if last is None
-                               else round((time.monotonic() - last[0]) * 1000.0, 1)),
+                               else round((time.perf_counter() - last[0]) * 1000.0, 1)),
             "tension_err": (None if sensor is None else int(sensor.protocol_errors)),
             "armed": bool(self.armed),
             "cl": bool(self.cl_enabled),
             "mode": self._cl_mode,
             "plot_ms": int(self.plot_timer.interval()),
             "table_ms": int(self.table_timer.interval()),
+            "link": self._link_rates,
         }
         try:
             with open(TELEMETRY_PATH, "a", encoding="utf-8") as fh:
@@ -10181,7 +11607,8 @@ class ScopeWindow(QMainWindow):
         self._ctrl_status("CSV 导出中…", log=False)
         # 快照缓冲数据后在后台线程写文件，避免冻结界面。
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        servo_fields = ("abs", "raw", "speed", "load", "current", "volt", "temp")
+        # tgt 也导出：直控下才有值（见 _send_direct_targets），闭环下由律写。
+        servo_fields = ("abs", "tgt", "raw", "speed", "load", "current", "volt", "temp")
         jobs = [
             (f"enc_raw_{stamp}.csv",
              [(f"J{j:02d}", self.channels[f"enc_raw_{j}"]) for j in range(ENCODER_COUNT)]),
@@ -10198,10 +11625,11 @@ class ScopeWindow(QMainWindow):
                             if ch.buf.count > 0]
                     if not live:
                         continue
-                    n = min(len(t) for _, t, _ in live)
-                    t_ref = live[0][1][-n:]
-                    dump_csv(fname, [name for name, _, _ in live], list(t_ref),
-                             [list(v[-n:]) for _, _, v in live])
+                    # 必须按各自时间戳并表：ABS/遥测/磁编是**三条独立上行流**，
+                    # 按列尾对齐会让同一行混进不同时刻的量（旧实现实测 12002 行
+                    # 里只有 1745 个不同时间戳）。
+                    dump_csv_merged(fname, [name for name, _, _ in live],
+                                    [(name, t, v) for name, t, v in live])
             finally:
                 self.exportFinished.emit()
 
@@ -10235,14 +11663,6 @@ class ScopeWindow(QMainWindow):
             self.abstime_check.setChecked(data.get("abstime", False))
             self.only_online_check.setChecked(data.get("only_online", True))
             self.ramp_check.setChecked(data.get("ramp", True))
-            # 🛡 安全保护总开关（旧布局无此键 → 按默认开启，绝不给老配置放水）
-            safety_on = bool(data.get("safety_on", True))
-            self.safety_check.blockSignals(True)
-            self.safety_check.setChecked(safety_on)
-            self.safety_check.blockSignals(False)
-            if not safety_on:
-                self._ctrl_status("⚠ 安全保护为「关闭」状态（来自上次布局）："
-                                  "直控不查张力，确认后再干活")
             if "ramp_rate" in data:
                 self.ramp_rate_spin.setValue(int(data["ramp_rate"]))
             if "step" in data:
@@ -10259,6 +11679,10 @@ class ScopeWindow(QMainWindow):
             for k, v in data.get("cl_params", {}).items():
                 if k in self.cl_edits:
                     self.cl_edits[k].setText(str(v))
+            self.cl_lead_check.setChecked(bool(data.get("coordinated_lead", False)))
+            if self.cl_lead_check.isChecked() or data.get("imp_target_ff_active", False):
+                # 协调前馈需重新启用。旧版目标前馈曾暂停实测补偿，不能在升级时自动开启。
+                self.cl_edits["ff_len"].setText("0")
             hybrid = data.get("c1_position_params")
             if not isinstance(hybrid, dict):
                 # 旧版只有 C1 参数归属混合模式，公用角度参数由专用默认值接替。
@@ -10289,6 +11713,12 @@ class ScopeWindow(QMainWindow):
                 for k, v in fp.items():
                     if k in self.cl_edits:
                         self.cl_edits[k].setText(str(v))
+            self._legacy_roll_tau_sign = data.get("legacy_roll_tau_sign")
+            if data.get("cl_sign_version") != 2:
+                self._legacy_roll_tau_sign = (fp or {}).get(
+                    "roll_tau_sign", data.get("cl_params", {}).get("roll_tau_sign"))
+                for key in ("tau_roll", "tau_pitch"):
+                    self.cl_edits[key].setText("0")
             tg = data.get("tension_guard")
             if isinstance(tg, dict):
                 self._tension_guard_saved.update(
@@ -10296,11 +11726,28 @@ class ScopeWindow(QMainWindow):
                 # 观测台若已开着（罕见：布局重载），把存档回填进当前控件
                 if self.tension_fmin_edit is not None:
                     self.tension_fmin_edit.setText(self._tension_guard_saved["f_min"])
-                    self.tension_fmax_edit.setText(self._tension_guard_saved["f_max"])
+                # 将旧观测台和边界行的两份过载值合并，不能因迁移放宽保护。
+                legacy = self._tension_guard_saved.pop("f_max", "").strip()
+                if legacy:
+                    hard = self.cl_edits["fmax_f"]
+                    try:
+                        if not math.isfinite(float(legacy)) or float(legacy) < float(hard.text()):
+                            hard.setText(legacy)
+                    except ValueError:
+                        hard.setText("")
+                self._tension_guard_saved["f_max"] = ""
+                self._publish_limits()
             tl = data.get("tension_link")
             if isinstance(tl, dict):
                 self._tension_link_saved.update(
                     {k: str(v) for k, v in tl.items() if k in ("port", "baud", "hz")})
+                # 旧现场布局曾保存 250 Hz。仅首次迁移，之后保留用户手动选择。
+                if "tension_link_version" not in data:
+                    try:
+                        if float(self._tension_link_saved["hz"]) == 250:
+                            self._tension_link_saved["hz"] = f"{TENSION_POLL_HZ:g}"
+                    except ValueError:
+                        pass
             estimate_k = data.get("tension_estimate_k_n_mm")
             if (isinstance(estimate_k, list) and len(estimate_k) == 2
                     and all(isinstance(value, str) for value in estimate_k)):
@@ -10364,6 +11811,7 @@ class ScopeWindow(QMainWindow):
             watch_saved = data.get("watch_params") or data.get("watch_last")
             if watch_saved:
                 self._saved_watch_params = [k for k in watch_saved if isinstance(k, str)]
+            self.cl_ff_check.setChecked(bool(data.get("cl_ff_on", True)))
             if "cl_roll_on" in data:
                 self.cl_roll_check.setChecked(bool(data["cl_roll_on"]))
             if "cl_pitch_on" in data:
@@ -10410,10 +11858,11 @@ class ScopeWindow(QMainWindow):
             "abstime": self.abstime_check.isChecked(),
             "only_online": self.only_online_check.isChecked(),
             "ramp": self.ramp_check.isChecked(),
-            "safety_on": self.safety_check.isChecked(),
+            "safety_on": True,
             "ramp_rate": self.ramp_rate_spin.value(),
             "step": self.step_combo.currentText(),
             "cl_params": {k: e.text() for k, e in self.cl_edits.items()},
+            "coordinated_lead": self.cl_lead_check.isChecked(),
             "c1_position_params": legacy_hybrid,
             "hybrid_return_cable": self._hybrid_return_index,
             "hybrid_tension_profiles": hybrid_profiles,
@@ -10429,6 +11878,7 @@ class ScopeWindow(QMainWindow):
             # 旧条目引用 f1_tgt 等已删字段，v2 升级后每次保存 KeyError 全局丢档
             # （2026-11-02 修复，用户报"重启都归 0"的真凶）。
             "tension_guard": dict(self._tension_guard_saved),
+            "tension_link_version": 2,
             "tension_link": dict(self._tension_link_saved),
             "tension_estimate_k_n_mm": list(self._tension_estimate_k),
             "tension_trend": self._tension_trend_on,
@@ -10446,6 +11896,9 @@ class ScopeWindow(QMainWindow):
                           for m in getattr(self, "_h_markers", ())
                           if math.isfinite(float(m.value()))],
             "cl_roll_on": self.cl_roll_check.isChecked(),
+            "cl_sign_version": 2,
+            "legacy_roll_tau_sign": getattr(self, "_legacy_roll_tau_sign", None),
+            "cl_ff_on": self.cl_ff_check.isChecked(),
             "cl_pitch_on": self.cl_pitch_check.isChecked(),
             # 逐绳使能开关（缺省=全勾选；旧布局无此键按全勾处理）
             "cable_enable": {str(m): cb.isChecked()
@@ -10470,6 +11923,10 @@ class ScopeWindow(QMainWindow):
             self.rt_window.close()
         # 正弦记录：无论有没有在跑闭环，关窗都要收口（未武装时 _on_stop 不会执行）
         self._sine_log_close()
+        t = getattr(self, "_direct_log_timer", None)
+        if t is not None:
+            t.stop()
+        self._direct_log_close()
         self._safety("APP_CLOSE")
         if self._tension_sensor is not None:
             self._tension_disconnect("主窗关闭")
@@ -10487,6 +11944,12 @@ class ScopeWindow(QMainWindow):
             self._close_after_tension = True
             event.ignore()
             return
+        # 电机停止及串口断开完成后才等最后的落盘，绝不把等待放进停环或急停路径。
+        deadline = time.monotonic() + 2.
+        for thread in self._experiment_writers:
+            thread.join(max(0., deadline - time.monotonic()))
+            if thread.is_alive():
+                safety_log("RECORD_WARNING", message="退出时自动记录未写完")
         super().closeEvent(event)
 
 
@@ -10670,4 +12133,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-

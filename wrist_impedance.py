@@ -1,21 +1,20 @@
-"""阻抗控制外环（2026-11-22 框架，`τ_ff` 待补）。
-
-**定位**：这是四层控制里的**最外层**（任务层）。它只做一件事：
-
-    位置误差 ──► 力矩目标
+"""阻抗控制外环（任务层）：位置误差 → 力矩目标。纯函数，不含任何硬件语义。
 
      τ* = K_θ·(q* − q) + D_θ·(q̇* − q̇) + τ_ff
 
-算出的 τ* 交给**力矩层**（`wrist_tda.allocate_torque_priority` → 三缆张力
-目标 → 张力环 PI），所以本模块：
+算出的 τ* 交给**力矩层**（`mmhand_scope._cl_tick_force` → `wrist_tda.allocation_step`
+→ 三缆张力目标 → 张力环 PI）。所以本模块：
 
 * 不碰电机、不碰张力、不知道缆怎么分
-* 纯函数、无状态、可单测（100% 可复现）
+* 纯函数、无状态、可单测
 * 与 `wrist_force_law` / `wrist_tda` 同一条"可逐行译成 C"的口径
 
 > **符号约定**：本模块输出的是 **UI 角度口径**的 τ（与传入的 `roll_deg` 同号）。
-> 硬件方向修正不在本模块做——上位机 `_cl_tick_impedance` 会把 roll 乘
-> `IMPEDANCE_ROLL_SIGN`（2026-11-23 台架实测 roll 方向反），pitch 不动。
+> 硬件方向修正**不在这里做** —— 上位机 `_cl_tick_impedance` 会把整条 roll 轴
+> （K 项、D 项、τ_ff 一起）乘 `IMPEDANCE_ROLL_SIGN`，pitch 不动。
+> ⚠ 之后再经力控链的 `s_r = MODEL_AXIS_SIGN[0] × 「τ方向」`，所以
+> `IMPEDANCE_ROLL_SIGN` 与「τ方向」**不可能同时正确**，至少一处是错补偿；
+> 必须按"给 +τ 看腕往哪转"实测定论（详见 docs/结果 与公式总表 H 组）。
 
 ## 三个参数的物理意义
 
@@ -23,22 +22,24 @@
 |---|---|---|
 | `K`（刚度）[N·m/rad] | 偏离目标就给回中力矩 | **退化成纯力矩控制**（τ=τ_ff） |
 | `D`（阻尼）[N·m/(rad/s)] | 抑制回中过冲 | 无阻尼（可能振荡） |
-| `τ_ff`（前馈）[N·m] | 抵消重力/外载（**待补**） | 目标点会被自重压偏 `τ_g/K` |
+| `τ_ff`（前馈）[N·m] | 抵消重力/外载 | 目标点会被自重压偏 `τ_g/K` |
 
 ## 为什么 K 不能无限大
 
-`K` 越大越"硬"，但需要的力矩也越大：
-
     τ = K·|q* − q|  ⟹  偏 0.2 rad(11.5°) 时 τ = 0.2K
 
-本机力矩能力约 0.43~1.44 N·m（方向不对称）⟹ `K ≲ 1.5 N·m/rad` 较安全，
-更硬就交给**位置模式**（缆弹性刚度 4.3/20 N·m/rad）。
+本机力矩能力（V4 几何 θ=0，f∈[0.5,30]）是 **roll +0.40 / −0.36、pitch +2.45 / −0.53**
+N·m —— 方向极不对称。约束来自**最差方向**（roll），所以 `K ≲ 1.5 N·m/rad` 较安全；
+更硬就交给**位置模式**（缆弹性刚度高得多）。
 
-## 未实现的接线（下一步）
+## 接线现状
 
-* `τ_ff`：起环静止时锁一次 `τ_ff = R(q0)·f_meas0`（不需要知道腕质量）
-* ~~阻尼用的 `q̇`~~ —— **2026-11-25 已接线**：上位机用 `RateFilter`
-  （差分 + 一阶低通）从 J16/J17 磁编算角速度，传 `q̇* − q̇` 进来。
+* 阻尼用的 `q̇`：**已接线**（2026-11-25）。上位机 `RateFilter`（差分 + 一阶低通，
+  τ=30 ms）从 J16/J17 磁编算角速度，传 `q̇* − q̇` 进来。
+* `τ_ff`：**已接线的是"界面给幅值"的路子** —— `mmhand_scope._tau_ff` 读
+  「τff@90°」两个框，调本文件的 `gravity_tau_sine`（串列式正弦 + 自动取反）。
+  "起环静止时锁一次 `R·f_meas`"那条自动路子**未实现**，也不再需要（参数可直接给）。
+* 角度死区：`imp_deadband` 留空时沿用位置模式的「死区」框（见 `_imp_deadband`）。
 """
 from __future__ import annotations
 
@@ -186,11 +187,13 @@ class RateFilter:
                    而不是内部取时，便于单测与跨线程一致。
 
         Returns:
-            (droll_dps, dpitch_dps)；非法输入 / 首拍 / 间隔越界 → (0, 0)。
+            (droll_dps, dpitch_dps)。重复或倒序的帧保留上次估计，其余无效间隔输出零。
         """
         if not (_finite(roll_deg) and _finite(pitch_deg) and _finite(now_s)):
             return 0.0, 0.0
         prev, prev_t = self._prev, self._prev_t
+        if prev_t is not None and now_s <= prev_t:
+            return tuple(self._rate)
         self._prev = (float(roll_deg), float(pitch_deg))
         self._prev_t = float(now_s)
         if prev is None or prev_t is None:
@@ -201,8 +204,8 @@ class RateFilter:
             self._rate = [0.0, 0.0]
             return 0.0, 0.0
         lim = self.max_dps
-        raw_r = (float(roll_deg) - prev[0]) / dt
-        raw_p = (float(pitch_deg) - prev[1]) / dt
+        raw_r = ((float(roll_deg) - prev[0] + 180.0) % 360.0 - 180.0) / dt
+        raw_p = ((float(pitch_deg) - prev[1] + 180.0) % 360.0 - 180.0) / dt
         raw_r = max(-lim, min(lim, raw_r))
         raw_p = max(-lim, min(lim, raw_p))
         a = dt / (self.tau_s + dt) if self.tau_s > 0.0 else 1.0

@@ -1,4 +1,41 @@
-"""混合模式专用参数和复位绳张力 PID。角度 PID 复用现有控制律。"""
+"""混合模式：复位绳（默认 C1）恒张力 + 其余两绳管角度的专用参数与张力 PID。
+
+## 这个模块只负责"复位绳那一根"
+
+角度那两根完全复用 `wrist_control_law.wrist_control_step_pid`（见
+`mmhand_scope._cl_tick_c1_position`）。本文件给的是**复位绳**那一套：
+
+    C1TensionParams       参数（目标张力、PID、步长、行程、张力上下限）
+    C1TensionState        状态（积分、残差、上一拍张力/绳长、滤波后的 dF/dt）
+    c1_tension_target()   一拍：→ C1TensionOutput（绝对目标 counts + 三项分解）
+    coupling_ratios()     复位绳与另两绳的稳态耦合比（纯几何，见下）
+    c1_share_of_preload() 复位绳在预紧方向里的份额
+
+## 复位绳为什么单独一套 PID
+
+它没有位置目标 —— 它控的是**张力**，而且只有它有张力传感器。所以执行量是
+"在实测位置基础上走一步 counts"，与三个力控模式同一个增量语义。
+
+## 耦合比与"份额"（纯几何，与负载无关）
+
+由 `P = [R; n̂ᵀ]`、`f = P⁻¹[τ; t]` 可得 `∂f/∂t = n̂`（力矩不变、只改预紧），
+于是「复位绳 +1 N，另两绳各变多少」= `n̂/n̂[r]`：
+
+    s2 = n̂[1]/n̂[0],  s3 = n̂[2]/n̂[0]
+
+`n̂[0]`（= `c1_share_of_preload`）就是 C1 的"纯预紧程度"：
+→1 加力不打扰别人，→0 加 1 N 逼出另两绳好几 N。
+
+⚠ **V4 几何下 n̂[0] ≈ 0.95**（1.0/2.0 几何是 0.26~0.29），所以 C1 现在基本是
+"纯预紧缆"，耦合比降到 0.2 左右。旧文档里"加 1 N 逼出 2~5 N、姿态偏 1.9°/N"
+的结论是旧几何的，**在 V4 下不成立**（重算见 docs/公式总表 D2）。
+
+## 符号
+
+`tighten_sign = −1 if spool_k > 0 else +1`：`spool_k`（= 标定的 k）是
+"counts 增大 ⇒ 绳变长"的系数，所以收紧要反号。**不要**再引入第二个符号开关，
+C1 这一路的方向全部由 `spool_k` 的符号决定。
+"""
 
 from dataclasses import dataclass
 import math
@@ -87,6 +124,11 @@ class HybridWristParams:
     pitch_target_deg: float
     c1: C1TensionParams  # 复位绳张力参数，沿用原存档字段口径
     return_cable: int = 0
+    # 是否用静力解算（`wrist_hybrid_solve`）把复位绳目标钳进
+    # 「另外两绳都落在 [min_n, max_n]」的可行区间。默认 False = 不参与控制，
+    # 界面开关打开时由 `_read_c1_position_params` 显式传 True。
+    # ponytail: 2026-12-09 从 HEAD 回退时丢过这个字段，导致 20 个测试 TypeError。
+    solve_limit: bool = False
 
 
 class C1TensionState:

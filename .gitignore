@@ -56,3 +56,4 @@ ROSexample/**/log/
 *.bak-*
 docs/ai/build/
 _acl_recovery/
+/build/

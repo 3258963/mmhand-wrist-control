@@ -1,4 +1,29 @@
-"""观测台里的三绳张力对比。仅读反馈，试验基准属于当前观测台会话。"""
+"""观测台：三绳张力的"C1 实测 vs C2/C3 估算"对比面板。**只读反馈，不参与控制**。
+
+## 它显示什么
+
+混合模式下只有复位绳有张力传感器。这个面板把三条线摆在一起：
+
+* C1：传感器实测；
+* C2/C3：`wrist_tension_estimate.static_c23_tensions` 用 C1 实测 + 当前 R
+  反算的**估算值**（静力平衡，准静态假设）；
+* 另外给出**弹性伸长** `elastic_extension_m`：绳路需要多长 vs 电机放了多少绳，
+  差值就是这根绳现在松/紧多少。这是唯一能"看见"松绳的通道。
+
+## 采样与配对
+
+`_Sample` 把一拍的角度、张力、电机位置、卷筒系数、基准 key 一起存下来。
+`MAX_SAMPLE_SKEW_S` 限制角度与张力样本的最大时间偏差 —— 超了就丢弃这一拍，
+不拿错位的数据算伸长（张力 250 Hz、磁编 100 Hz，两者本来就不是同时刻）。
+
+试验基准（reference）属于**当前观测台会话**，换会话要重取，不跨会话沿用。
+
+## 前提与限制
+
+* C2/C3 是**估算**，不是测量：假设已静力平衡、且 R 准。动态过程、导管摩擦、
+  R 模型误差都会让它偏。
+* 几何随 V4 切换后数值全变了（R、n̂ 都不同），所以任何"标定过的期望值"都不通用。
+"""
 from __future__ import annotations
 
 import math
@@ -14,6 +39,7 @@ from PySide6.QtWidgets import (
 
 from mmhand_scope_export import dump_csv
 from wrist_force_law import F_SENSOR_MIN_N, STALE_MS
+from wrist_feedback import POSE_MAX_S
 from wrist_model import PITCH, ROLL, WristModelOut
 from wrist_tension_estimate import elastic_extension_m, static_c23_tensions, tension_error_n
 
@@ -158,7 +184,7 @@ class TensionEstimatePanel(QWidget):
         scope = self.scope
         last = scope._tension_last
         calib = scope.wrist_calib
-        now = time.monotonic()
+        now = time.perf_counter()
         if (scope._tension_sensor is None or last is None
                 or not (0.0 <= now - last[0] <= STALE_MS / 1000)):
             raise ValueError("等待新鲜的 C1 张力")
@@ -170,7 +196,7 @@ class TensionEstimatePanel(QWidget):
         rel_now = now - scope.t0
         f_time = last[0] - scope.t0
         enc = [scope.channels[key].buf.last_sample() for key in ("enc_raw_16", "enc_raw_17")]
-        if not all(0.0 <= rel_now - t <= STALE_MS / 1000 and math.isfinite(v) for t, v in enc):
+        if not all(0.0 <= rel_now - t <= POSE_MAX_S and math.isfinite(v) for t, v in enc):
             raise ValueError("磁编反馈无效或已过期")
         stamps = (enc[0][0], enc[1][0], f_time)
         if max(stamps) - min(stamps) > MAX_SAMPLE_SKEW_S:
@@ -190,7 +216,7 @@ class TensionEstimatePanel(QWidget):
             t, value = scope.channels[key].buf.last_sample()
             sample_stamps = (*stamps, t)
             is_aligned = max(sample_stamps) - min(sample_stamps) <= MAX_SAMPLE_SKEW_S
-            valid = (0.0 <= rel_now - t <= STALE_MS / 1000 and is_aligned
+            valid = (0.0 <= rel_now - t <= POSE_MAX_S and is_aligned
                      and math.isfinite(value) and math.isfinite(spool[i]) and spool[i] != 0)
             counts.append(value if valid else NAN)
         reference_key = (scope.t0, tuple(scope.angle_baseline[j] for j in (16, 17)),

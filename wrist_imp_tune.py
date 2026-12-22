@@ -128,14 +128,6 @@ def _per_stage(data):
     """把行按 stage 分档（stage 列存的是档序号字符串）。"""
     st = data.get("stage") or []
     out = {}
-    for v in st:
-        try:
-            s = int(float(v))
-        except (TypeError, ValueError):
-            continue
-        out.setdefault(s, []).append(len(out.get(s, [])) + 0)  # 占位，下面重建
-    # 重建：按行号
-    out = {}
     for i, v in enumerate(st):
         try:
             s = int(float(v))
@@ -152,7 +144,7 @@ def metrics(data, k_roll: float, k_pitch: float):
     res = []
     stg = stages()
     for s, idx in sorted(groups.items()):
-        if s >= len(stg):
+        if s < 0 or s >= len(stg):
             continue
         name, kind, axis, tgt = stg[s]
         rec = {"stage": s, "name": name, "kind": kind, "axis": axis,
@@ -171,11 +163,15 @@ def metrics(data, k_roll: float, k_pitch: float):
             span = (tgt - a0) if kind == KIND_STEP and axis == ax else 0.0
             entry = {"axis": ax}
             if alp:
+                caps = data.get("alpha_cap")
                 entry["alpha_min"] = min(alp)
+                if caps:
+                    entry["physical_alpha_min"] = min(
+                        a / max(caps[j], 1e-6) for a, j in zip(alp, idx))
             if span != 0.0 and abs(span) > 0.2:
                 d = 1.0 if span > 0 else -1.0
                 peak = max(d * v for v in ang) * d
-                entry["os_pct"] = max(0.0, (peak - tgt) / abs(span) * 100.0)
+                entry["os_pct"] = max(0.0, d * (peak - tgt) / abs(span) * 100.0)
                 # 进入 ±5% 跨度的时间
                 tol = 0.05 * abs(span)
                 settle = None
@@ -204,13 +200,14 @@ def _clamp(v, key):
     return max(lo, min(hi, v))
 
 
-def tune(stage_metrics, gains, max_rounds_hit=False):
+def tune(stage_metrics, gains, max_rounds_hit=False, *, enabled=(True, True)):
     """本轮指标 → 下一轮阻抗增益。
 
     Args:
         stage_metrics: `metrics()` 的输出
         gains: `{"k": [k_roll, k_pitch], "d": [..], "tau_ff": [..]}`
         max_rounds_hit: 轮数用完 → 只保守（不再涨 K）
+        enabled: 本轮实际参与的轴，未选轴不参与收敛判定
 
     Returns:
         `(new_gains, notes, converged)`
@@ -224,11 +221,16 @@ def tune(stage_metrics, gains, max_rounds_hit=False):
         alpha_min = 1.0
         os_worst = 0.0
         settle_worst = 0.0
+        if not enabled[ax]:
+            notes.append("未参与调参，保留原增益")
+            continue
         for rec in stage_metrics:
+            if rec.get("axis") != ax:
+                continue  # 其他轴阶跃造成的分配饱和不能归因于本轴
             for e in rec["axes"]:
                 if e["axis"] != ax:
                     continue
-                alpha_min = min(alpha_min, e.get("alpha_min", 1.0))
+                alpha_min = min(alpha_min, e.get("physical_alpha_min", e.get("alpha_min", 1.0)))
                 if "os_pct" in e:
                     os_worst = max(os_worst, e["os_pct"])
                 if "settle_s" in e:

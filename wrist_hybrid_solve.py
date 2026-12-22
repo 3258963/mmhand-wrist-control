@@ -2,9 +2,8 @@
 
 ## 为什么需要
 
-混合模式控制的是「复位绳恒张力 + 其余两绳管角度」。三根绳里只有复位绳有
-张力传感器，另外两绳的张力是**角度环命令的绳长**间接决定的，操作者完全
-看不到。而它们必须落在 ``[f_min, f_max]`` 里：
+混合模式控制的是「复位绳恒张力 + 其余两绳管角度」。另外两绳的张力由角度环命令的绳长间接决定。
+解算的三根绳都必须落在 ``[f_min, f_max]`` 里：
 
 * 低于 ``f_min`` → 松绳，那根绳不再参与约束，双轴控制退化成一轴；
 * 高于 ``f_max`` → 过载。
@@ -28,7 +27,7 @@
 
 把 ``f_min ≤ b − u·f₁ ≤ f_max`` 对两绳各解一次，得到复位绳的**可行区间**：
 
-    F₁ ∈ [max(下界), min(上界)] ∩ [0, ∞)
+    F₁ ∈ [max(下界), min(上界)] ∩ [f_min, f_max]
 
 这个区间就是"这一档能不能加"的硬边界 —— 比状态行里那个 ``⚠耦合重`` 更定量。
 
@@ -37,8 +36,10 @@
 * ``r_m``：``wrist_eval(...).r_m``，即 R，**单位 m**（行=轴 roll/pitch，列=绳）；
 * ``f1_n`` / ``f_min`` / ``f_max``：N；
 * ``tau_nm``：两轴需要的绳合力矩 (τ_roll, τ_pitch)，N·m，缺省 ``(0, 0)``
-  = 只算预紧的静态分布（零净绳力矩，等价于 ``MMHand C1恒张力下的C2和C3张力估计``
-  第 1 节的"中位算例"）。注意：**区间的宽度与 τ 无关**，τ 只平移上下界。
+  = 只算预紧的静态分布（零净绳力矩）。
+  合力矩改变会移动各绳的约束，三绳交集的宽度也可能改变。
+  （原先指向的 ``MMHand C1恒张力下的C2和C3张力估计.md`` 已在 2026-12-07 文档清理时
+  并入 ``docs/混合模式_控制逻辑与测试调参.md`` 附录 D，那份根文档已删除。）
 
 本模块是纯函数：无 Qt / 串口 / 全局状态，100 Hz 控制线程可直接调用。
 """
@@ -60,7 +61,7 @@ class HybridSolve:
     Attributes:
         f2_n / f3_n: 另外两绳在当前 ``f1_n`` 下的张力，N（按编号升序，
             与 ``r_m`` 的列序一致；复位绳本身不在里面）。
-        f1_lo_n / f1_hi_n: 复位绳的可行区间，N。``f1_hi_n`` 无上界时为 ``inf``。
+        f1_lo_n / f1_hi_n: 复位绳的可行区间，N。上界不能超过复位绳自身上限。
         f1_target_n: 把请求值钳进区间后的复位绳目标，N。
         limited: 请求值是否真的被钳动了。
         feasible: 区间是否非空（False 时 ``f1_target_n`` 等于原请求值，不应使用）。
@@ -131,7 +132,7 @@ def solve(r_m, f1_n, f_min, f_max, tau_nm=(0.0, 0.0),
     f_i = b_i - u_i * f1
     f_j = b_j - u_j * f1
 
-    lo, hi = 0.0, math.inf
+    lo, hi = lo_f, hi_f
     empty = False
     for u, bb in ((u_i, b_i), (u_j, b_j)):
         if abs(u) <= _U_EPS:
@@ -148,7 +149,7 @@ def solve(r_m, f1_n, f_min, f_max, tau_nm=(0.0, 0.0),
     feasible = (not empty) and lo <= hi
     if not feasible:
         return HybridSolve(f_i, f_j, lo, hi, f1, False, False,
-                           "复位绳张力可行区间为空（另外两绳无法同时落在张力界限内）")
+                           "复位绳张力可行区间为空（三绳无法同时落在张力界限内）")
 
     target = min(max(f1, lo), hi)
     return HybridSolve(f_i, f_j, lo, hi, target, abs(target - f1) > 1e-9, True)

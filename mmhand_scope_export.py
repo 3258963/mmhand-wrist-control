@@ -59,6 +59,36 @@ def dump_csv(filename: str, header: list[str], t: list[float], columns: list[lis
     return path
 
 
+def dump_csv_merged(filename: str, header: list[str], series,
+                    *, value_precision: int = 2) -> Path | None:
+    """把**各自独立采样**的若干列按时间戳并成一张表（外连接）。
+
+    `series` = [(name, t_array, v_array), ...]。每个不同时间戳一行，缺的列留空。
+
+    为什么必须这样：`dump_csv` 是"按列尾对齐直接并排"的，只适用于同一帧里同时
+    产生的列。ABS(50Hz)、遥测(50Hz)、磁编(150Hz) 是三条独立上行流，各自的时间戳
+    不同；按列尾对齐会让同一行的位置和速度属于不同时刻（现场实测：12002 行里只有
+    1745 个不同时间戳，大量整行重复而某几列在变）。并表后可放心做差分/相关。
+    """
+    path = safe_export_path(filename)
+    if path is None:
+        return None
+    rows = {}
+    for name, t_col, v_col in series:
+        for ts, val in zip(t_col, v_col):
+            rows.setdefault(float(ts), {})[name] = float(val)
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf)
+    writer.writerow(["t_s"] + header)
+    for ts in sorted(rows):
+        cells = rows[ts]
+        writer.writerow([f"{ts:.3f}"] + [
+            "" if (v := cells.get(name)) is None or v != v
+            else f"{v:.{value_precision}f}" for name in header])
+    path.write_text(buf.getvalue(), encoding="utf-8-sig", newline="")
+    return path
+
+
 def save_layout_json(layout: dict) -> bool:
     """把界面布局（勾选/颜色/选项）写到固定路径，主线程外也可调用。"""
     import json

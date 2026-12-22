@@ -1,24 +1,50 @@
-"""张力分配算法 TDA（Tension Distribution Algorithm）—— 纯函数，无 UI/串口依赖。
+"""张力分配（Tension Distribution）：τ → 三缆 f_d，纯函数，无 UI/串口依赖。
 
-论文 §8.3 的核心贡献：给定期望关节力矩 τ_d 和预紧参数 t，
-在上下限约束 [f_min, f_max]^3 内求三缆张力 f_d，饱和时用标量 α 优雅缩力矩。
+## 这个文件里有四套"看起来都像分配"的东西，先认清再用
 
-数学：
-    P = [R(q)(2×3); n̂ᵀ(1×3)]   —— 3×3 可逆（n̂ = positive_null_direction）
+| 函数 | 口径 | 谁在用 |
+|---|---|---|
+| `allocation_step` | **现行**。α 由闭式能力内生 + t 反解，永远给可行解 | `mmhand_scope._cl_tick_force`（生产路径） |
+| `capacity_closed_form` | 只查"该方向最多能给多大力矩"，O(m²) 无迭代 | 界面能力显示、测试 |
+| `allocate_torque_priority` | 契约很硬：α 必须 =1，做不到返回 None | 测试、`torque_capacity` |
+| `tda_solve` | **旧口径**：固定预紧 t、超界就缩 α | 只在 `__main__` 自测里出现 |
+
+`tda_solve` 与 `allocation_step` 的差别不是写法，是**语义**：
+前者把 `preload_t` 当**设定值**（用户给多少就钉多少），后者当**下限**
+（能低就低，力矩优先）。生产中用的是后者；`tda_solve` 留着只为对照与自测。
+
+## 共同数学
+
+    P = [R(q)(2×3); n̂ᵀ(1×3)]  ∈ ℝ³ˣ³     （n̂ = positive_null_direction）
     f_d = P⁻¹ · [τ_r, τ_p, t]ᵀ
-    约束：f_min ≤ f_d[i] ≤ f_max
-    超界时：α·τ_d + P⁻¹·[0,0,t]ᵀ 仍满足约束，α ∈ [0,1] 二分/闭式
+    约束 f_min ≤ f_d[i] ≤ f_max；超界时沿 **τ 方向**缩 α（预紧项不动）
 
-单位：τ N·m，f N，R m/rad（wrist_model 已提供）。
+两个恒等式（`R·P⁻¹ = [I₂ 0]`、`n̂ᵀP⁻¹ = [0 0 1]`）保证：
+`P⁻¹` 的第三列恰好是 `n̂`，前两列是单位力矩的最小范数张力解。
 
-对应 C 结构（移植用）：
+单位：τ N·m、f N、R m/rad（wrist_model 已提供）。
+
+## 能力闭式的来龙去脉（2026-11-23）
+
+旧实现按轴各自二分再各砍各的 → 双轴组合会被**高估** → 砍完仍不可行 → 误判停环。
+现在改成"沿目标方向求最大缩放系数 m_max"，可闭式求出（推导见
+`docs/张力能力闭式推导_20261122.md`，代码见 `capacity_closed_form`）。
+与论文 Abdallah 2013 算法 2（迭代解 2×2）**逐位等价**，但无迭代、无 2×2 奇异风险，
+且附带给出"该方向的绝对能力"。
+
+## 对应 C 结构（移植用）
+
     typedef struct {
-        float f_min_n, f_max_n;   /* 上下限 N */
-        float alpha_min;          /* α 下限（低于此返回不可行 */
+        float f_min_n, f_max_n;   /* 每缆上下限 N */
+        float t_floor_n;          /* 预紧下限 N（不是设定值） */
+        float alpha_cap;          /* α 安全系数，1.0 = 对齐论文 */
     } tda_params_t;
-    int tda_solve(const float P_inv[9], const float tau_d[2],
-                  float t, const tda_params_t *p, float f_d[3],
-                  float *alpha_out);
+
+    /* 返回 flags；f_d 与 alpha 只在返回 TDA_OK/TDA_PRELOAD_RAISED/*_CLAMPED 时有效 */
+    int tda_allocation_step(const float r_m[2][3], const float null_dir[3],
+                            float tau_r, float tau_p,
+                            const tda_params_t *p,
+                            float f_d[3], float *alpha_out, float *t_out);
 """
 from __future__ import annotations
 
@@ -69,12 +95,11 @@ def preload_window(r_m, null_dir, tau_roll, tau_pitch, f_min, f_max):
     数学：`f_i(τ, p) = c_i·τ + p·n̂_i`，其中 `c = P⁻¹·[e_axis]`。
     对每根缆解 `f_min ≤ f_i ≤ f_max`，得到 p 的上下界，取交集。
 
-    与旧公式的关系：
-        τ = 0 时退化为  `f_min/max(n̂) … f_max/min(n̂)`？ ——不，见下：
-        τ = 0 时 `f_i = p·n̂_i`，所以是 `p ≥ f_min/max? ` 逐缆约束
-        ⇒ `p_min = max_i (f_min/n̂_i) = f_min/min(n̂)`
-        ⇒ `p_max = min_i (f_max/n̂_i) = f_max/max(n̂)`
-        与代码旧实现 `fmin/min(n̂) … fmax/max(n̂)` **完全一致**。
+    τ = 0 的特例（张紧模式的可行域），逐缆解 `f_min ≤ p·n̂_i ≤ f_max`：
+        p_min = max_i (f_min/n̂_i) = f_min / min(n̂)      ← 除**最小**分量
+        p_max = min_i (f_max/n̂_i) = f_max / max(n̂)      ← 除**最大**分量
+    **方向别写反**：下界由"最不争气"的那根决定，上界由"最先撞上限"的那根决定。
+    一般式含 τ 项（`c = P⁻¹[τ_r,τ_p,0]` 先平移），所以接重力前馈时公式不变。
 
     Args:
         r_m: 2×3 力臂矩阵（`wrist_eval().r_m`）
@@ -210,8 +235,9 @@ TDA_PRELOAD_INFEASIBLE = 1 << 5    # 用户预紧下限超过 s_hi（预紧本�
 # ---------------------------------------------------------------- 闭式能力
 # 2026-11-23：3 缆 2 轴的能力集是**沿方向凸集**，不是"每轴独立矩形"。
 # 旧实现按轴各自二分再各砍各的 → 双轴组合会被高估 → 砍完仍不可行 → 误判停环
-# （实测 (τ_r,τ_p)=(0.1,-2.0)：pitch 单轴能力 1.443，但叠加 0.1 roll 后
-#  真实能力只有 1.380，按轴砍到 1.429 仍然无解）。
+# （2026-11-23 实测，1.0 几何：(τ_r,τ_p)=(0.1,-2.0) 时 pitch 单轴能力 1.443，
+#  叠加 0.1 roll 后真实只有 1.380，按轴砍到 1.429 仍无解 —— 现象是真的，
+#  具体数字是旧几何，V4 下重算见 docs/公式总表 C4）。
 # 现在改成"沿目标方向求最大缩放系数"——这正是论文的 α，且可闭式求出。
 #
 # 推导（详见 docs/张力能力闭式推导_20261122.md）：
@@ -423,8 +449,9 @@ def torque_capacity(r_m, null_dir, t_floor, f_min, f_max,
                     axis=1, sign=1.0, tol=1e-6, hi=50.0):
     """当前位姿/预紧下可实现的 |τ| 上限 [N·m]（沿 `axis`：0=roll, 1=pitch）。
 
-    ⚠ **方向不对称**：`R` 的力臂对不同转向不同，实测 (0,0) 位姿 pitch 正向
-    0.50 vs 负向 1.44 N·m。所以必须传 `sign`（+1/-1，取目标力矩的符号）。
+    ⚠ **方向不对称**：`R` 的力臂对不同转向不同，所以必须传 `sign`（+1/-1，
+    取目标力矩的符号）。V4 几何 θ=0、f∈[0.5,30]：pitch +2.45 / −0.53、
+    roll +0.40 / −0.36 N·m（旧 1.0 几何是 pitch +0.50 / −1.44，方向正好相反）。
 
     二分找 `s_lo(τ) = s_hi(τ)` 的根；不可行返回 0.0。
     用于"超能力拒绝/钳制"与状态行显示。
@@ -454,43 +481,73 @@ def torque_capacity(r_m, null_dir, t_floor, f_min, f_max,
 
 
 if __name__ == "__main__":
-    # 自测
+    # 自测：**只断言性质，不写死数值**。
+    # 几何一换（V1→V2→V3→V4），所有"魔法数字"都会立刻失效；这里改成验不变量，
+    # 换几何重跑仍然有意义。
     from wrist_model import wrist_eval, positive_null_direction
 
+    FMIN, FMAX = 0.5, 50.0
     out = wrist_eval(0.0, 0.0)
     n = positive_null_direction(0.0, 0.0)
-    assert n is not None
+    assert n is not None, "θ=(0,0) 必须有全正零空间"
+    assert abs(sum(n[i] * n[i] for i in range(3)) - 1.0) < 1e-12, "n̂ 未归一化"
+    for row in out.r_m:
+        assert abs(sum(row[i] * n[i] for i in range(3))) < 1e-12, "R·n̂ ≠ 0"
 
-    # 恒零力矩 + 预紧
-    f, fl, a = tda_solve(out.r_m, n, 0.0, 0.0, 5.0, 0.5, 50.0)
-    assert f is not None and fl == TDA_OK and a == 1.0, (f, fl, a)
-    assert all(0.5 <= v <= 50.0 for v in f), f
-    print(f"恒零+预紧5N: f=[{f[0]:.3f},{f[1]:.3f},{f[2]:.3f}] alpha={a:.2f}")
+    def _check_identity(f_d, alpha, tr, tp, tag):
+        """R·f_d == α·τ* 且三缆都在盒内 —— 分配器的唯一硬契约。"""
+        got_r = sum(out.r_m[0][i] * f_d[i] for i in range(3))
+        got_p = sum(out.r_m[1][i] * f_d[i] for i in range(3))
+        assert abs(got_r - alpha * tr) < 1e-9, f"{tag}: roll 恒等式破了 {got_r}"
+        assert abs(got_p - alpha * tp) < 1e-9, f"{tag}: pitch 恒等式破了 {got_p}"
+        assert all(FMIN - 1e-9 <= v <= FMAX + 1e-9 for v in f_d), f"{tag}: 越界 {f_d}"
 
-    # 小力矩
-    f2, fl2, a2 = tda_solve(out.r_m, n, 0.05, -0.03, 5.0, 0.5, 50.0)
-    assert f2 is not None and a2 == 1.0, (f2, fl2, a2)
-    assert all(0.5 <= v <= 50.0 for v in f2), f2
-    print(f"τ=(0.05,-0.03): f=[{f2[0]:.3f},{f2[1]:.3f},{f2[2]:.3f}] alpha={a2:.2f}")
+    # ---- 生产路径 allocation_step：三种目标都应给出可行解 ----
+    for tr, tp in ((0.0, 0.0), (0.05, -0.03), (0.2, 0.6), (5.0, 5.0)):
+        f_d, fl, al, info = allocation_step(
+            out.r_m, n, tr, tp, 5.0, FMIN, FMAX)
+        assert f_d is not None, f"τ=({tr},{tp}) 应可行，实际 flags={fl}"
+        _check_identity(f_d, al, tr, tp, f"τ=({tr},{tp})")
+        print(f"allocation_step τ=({tr:+g},{tp:+g}): "
+              f"f=[{f_d[0]:.3f},{f_d[1]:.3f},{f_d[2]:.3f}] "
+              f"α={al:.3f} t={info['t']:.2f}N m_max={info['m_max']:.3f}")
 
-    # 大力矩 → α 缩放
-    f3, fl3, a3 = tda_solve(out.r_m, n, 5.0, 5.0, 5.0, 0.5, 50.0)
-    assert f3 is not None and a3 < 1.0, (f3, fl3, a3)
-    assert all(0.5 - 1e-6 <= v <= 50.0 + 1e-6 for v in f3), f3  # 数值容差
-    print(f"τ=(5,5) 大力矩: f=[{f3[0]:.3f},{f3[1]:.3f},{f3[2]:.3f}] alpha={a3:.3f} (缩放)")
+    # 超能力目标：α 必须 < 1，但**仍然可行**（这就是与 allocate_torque_priority 的差别）
+    f_big, fl_big, a_big, _ = allocation_step(
+        out.r_m, n, 5.0, 5.0, 5.0, FMIN, FMAX)
+    assert a_big < 1.0, "τ=(5,5) 远超能力，α 应被打折"
+    _check_identity(f_big, a_big, 5.0, 5.0, "超能力")
+    f_none, fl_none, _ = allocate_torque_priority(
+        out.r_m, n, 5.0, 5.0, 5.0, FMIN, FMAX)
+    assert f_none is None and fl_none & TDA_INFEASIBLE, (
+        "allocate_torque_priority 的契约是'要么全额、要么 None'")
 
-    # 预紧自身超界
-    f4, fl4, a4 = tda_solve(out.r_m, n, 0.0, 0.0, 100.0, 0.5, 50.0)
-    assert f4 is None and fl4 & TDA_INFEASIBLE, (f4, fl4, a4)
-    print(f"预紧100N超50N上限: 不可行 ✓")
+    # ---- 能力闭式：与暴力扫描一致（沿着方向找最大 α）----
+    for tr, tp in ((1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.6, 0.8)):
+        m_max = capacity_closed_form(out.r_m, n, tr, tp, 0.0, FMIN, FMAX)
+        assert m_max is not None and m_max > 0.0, f"方向 ({tr},{tp}) 能力应为正"
+        f_at, _, a_at, _ = allocation_step(
+            out.r_m, n, tr * m_max * 1.01, tp * m_max * 1.01, 0.0, FMIN, FMAX)
+        assert f_at is not None and a_at < 1.0 + 1e-9, "略超能力的请求必须被打折"
+        print(f"capacity_closed_form d=({tr:+g},{tp:+g}): m_max={m_max:.3f} N·m")
 
-    # 无零空间
-    out5 = wrist_eval(0.3, -0.2)
-    n5 = positive_null_direction(0.3, -0.2)
-    assert n5 is None
-    f5, fl5, a5 = tda_solve(out5.r_m if out5.math_valid else [[0]*3]*2,
-                            n5, 0.0, 0.0, 5.0, 0.5, 50.0)
-    assert f5 is None and fl5 & TDA_NO_NULL, (f5, fl5, a5)
-    print(f"偏位无零空间: 不可行 ✓")
+    # ---- 张紧模式的预紧窗口：τ=0 时的退化解要能复现 ----
+    win = preload_window(out.r_m, n, 0.0, 0.0, FMIN, FMAX)
+    assert win is not None
+    lo, hi = win
+    assert abs(lo - FMIN / min(n)) < 1e-9, "下界应除 min(n̂)"
+    assert abs(hi - FMAX / max(n)) < 1e-9, "上界应除 max(n̂)"
+    print(f"preload_window(τ=0): t ∈ [{lo:.3f}, {hi:.3f}] N")
 
-    print("wrist_tda 自测全部通过")
+    # ---- 失败分支：预紧自身超界 / 无零空间 ----
+    f_bad, fl_bad, a_bad, _ = allocation_step(
+        out.r_m, n, 0.0, 0.0, 100.0, FMIN, FMAX)
+    assert f_bad is None and fl_bad & TDA_PRELOAD_INFEASIBLE, (f_bad, fl_bad)
+    print("预紧 100 N 超上限: 不可行 ✓")
+
+    f_null, fl_null, a_null, _ = allocation_step(
+        out.r_m, None, 0.0, 0.0, 5.0, FMIN, FMAX)
+    assert f_null is None and fl_null & TDA_NO_NULL, (f_null, fl_null)
+    print("n̂=None: TDA_NO_NULL ✓")
+
+    print("wrist_tda 自测全部通过（性质断言，与几何无关）")

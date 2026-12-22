@@ -1,87 +1,80 @@
-"""腕部两轴负反馈控制律 —— 纯函数模块，专为移植设计。
+"""腕部位置环（角度闭环）：θ* → 三个电机的绝对 counts 目标。纯函数，专为移植设计。
 
 无任何 Qt / 串口 / 全局状态依赖；每个函数与 C 实现一一对应，
 迁移到 STM32 时按函数逐行翻译即可（float 运算，无动态分配）。
 
-对应 C 结构建议：
+## 生产中实际在跑的是哪一个
+
+`mmhand_scope._cl_tick` 调的是 **`wrist_control_step_pid`**，参数为：
+
+    feedforward=False, base_counts=实测, chord_from_fb=<界面「前馈」勾选>
+
+也就是下面的**变体 C / 变体 B**。`wrist_control_step`（v1 的
+`origin + gain·目标 + kp·error`）和 `wrist_control_step_model`（= ki=kd=0 的变体 A）
+都只是**兼容旧调用与 golden 测试**的壳，生产路径已不再用。
+
+## 三个变体（同一份代码，只差"锚在哪"）
+
+    A 前馈+PID（feedforward=True，绝对式）
+        out = origin + k·[L(θ*) − L(参考位姿)] + J(θ_fb)·δθ
+        参考位姿必须是 origin 对应的那个实测位姿，否则稳态偏 θ_e/(1+kp)。
+
+    B 纯 PID（feedforward=False，增量式）
+        out = 实测 counts + J(θ_fb)·δθ
+        没有"角度→绝对 counts"的映射，基准只能是实测位置。
+
+    C PID + 弦前馈（feedforward=False + chord_from_fb=True，增量式）
+        out = 实测 counts + k·[L(θ*) − L(θ_fb)] + J(θ_fb)·δθ
+        每拍从**当前位姿**重算弦，所以 e=0 时 Δ=0，稳态不含模型误差。
+
+    δθ = kp·e + ki·∫e·dt + kd·(−dθ_fb/dt)     [deg，关节角域]
+    J_i = −k_i·R_i·(π/180)                      [counts/deg，自带硬件方向]
+
+    变体 C 的三个代价（都已在 scope 里处理）：
+      · 指令 = 实测 + Δ，磁编噪声 1:1 进指令 → 静止时靠死区 + 小步不发挡住；
+      · 没有绝对锚点，编码器卡死会一直走 → 必须给累计行程上限（max_trim/soft_limit）；
+      · 等效增益取决于舵机响应和采样时间。
+
+## 位置领先量的近似模型
+
+未饱和、无延时、忽略 I/D 时，可用 v ≈ SERVO_LEAD_GAIN_S * step 估计。
+按 M27 的历史速度/误差中值 9.8 /s，100 Hz 下有 p ≈ 1 − 0.098·(k_ff+k_p)。
+例如 kp=0.6、k_ff=0.3 时，p≈0.912。实际延时、缆绳弹性及不同电机的差异
+均未计入，该估算只用于解释量级，不能用于判稳。
+
+## 符号是"无关"的（不要假设 k 的符号）
+
+`k` 的定义是 `Δcounts = k·Δl`：`k>0` ⇒ counts 增大是**放绳**，`k<0` ⇒ 收绳。
+k 的符号 = 硬件收放方向，由台架点动判定。位置环**不假设**它是正是负：
+`J_i = −k_i·R_i` 自带方向，所有变体的输出都随 k 的整体符号翻转。
+位置环**不需要** `trim_sign`（那是给没有雅可比的三个力控模式用的），
+但不变量仍然成立：`sign(trim_sign_i) = −sign(k_i)`，两者以同一次点动为准。
+
+## 几何接口
+
+`θ_model = θ_rel + δ`，全链只校正一次。角度接口一律 deg，rad 转换只在出口前一处。
+本模块是**纯模型口径**：UI/硬件角 → 模型角的换号（`MODEL_AXIS_SIGN`）由调用方做。
+
+## 对应 C 结构
+
     typedef struct {
-        int32_t origin[3];        /* M27/M28/M29 使能起点（counts） */
-        float   gain_roll[3];     /* ROLL 通道系数，counts/deg，带符号 */
-        float   gain_pitch[3];    /* PITCH 通道系数，counts/deg，带符号 */
-        float   kp;               /* 误差比例增益（无量纲） */
-        float   deadband_deg;     /* 死区（deg），抑制编码器噪声 */
-        float   target_limit_deg; /* 目标角限幅（deg） */
-        int32_t soft_limit;       /* 相对起点的输出限幅（counts） */
+        int32_t origin[3];        /* M27/M28/M29 使能起点 counts */
+        float   k_counts_per_m[3];/* 收放系数，counts/m，符号=硬件方向 */
+        float   zero_offset_deg[2];/* δr/δp：基线零位对应的模型角，deg */
+        float   kp, ki, kd;       /* 关节角域 PID */
+        float   deadband_deg, target_limit_deg, i_limit_deg, d_filter_alpha;
+        float   max_step, max_step_roll, max_step_pitch, k_ff;
+        int32_t soft_limit;
     } wrist_control_params_t;
 
-    void wrist_control_step(const wrist_control_params_t *p,
-                            float roll_deg, float pitch_deg,
-                            float roll_target_deg, float pitch_target_deg,
-                            int32_t out[3]);
-
-坐标约定：
-    roll/pitch 为相对"基准零点"的角度（deg，正负号由安装方向决定）；
-    out[i] 为 M27+i 的绝对 logical ABS 目标（counts）。
-
-v2 位置环（2026-10-25 前馈+P，2026-11-10 扩为两种结构）：
-    一种结构、两个变体，都由 wrist_control_step_pid 实现：
-
-    A. 前馈 + PID（feedforward=True，绝对式）
-       前馈 = k_i · [l_i(目标位姿) − l_i(参考位姿)]，l 由 wrist_model 六段几何求值；
-       参考位姿 = 启动瞬间的实测位姿（不是模型零位，否则稳态偏 θ_e/(1+kp)）。
-       PID  = 关节角域 δθ = kp·e + ki·∫e dt + kd·(−dθ_fb/dt)，
-              再经当前雅可比 J_i = −k_i·R_i 折算到 counts。
-    B. 纯 PID（feedforward=False，增量式）
-       没有"角度→绝对 counts"的模型映射，只能以**实测位置**为基准：
-       out = 实测 counts + J_i·δθ；δθ 同上（PID 在关节角域，比例/积分/微分都作用在 e 上）。
-
-    C. PID加前馈（feedforward=False + chord_from_fb=True，增量式）
-       每拍以**本拍实测位置**为基准，前馈也按**当前位姿→目标**重算（弦）：
-           out = 实测 counts + k_i·[l_i(θ*) − l_i(θ_fb)] + J_i(θ_fb)·δθ
-       与 A 的区别只在"锚在哪"：A 锚在起环瞬间（origin + l(θ*)−l(θ_ref)），
-       C 每拍从实测重新算，所以：
-         · e=0 时 Δ 恒为 0 ⟹ 稳态误差里不含模型/标定误差，ki=0 也能对零；
-         · 弦项自带二阶项，没有 A 的切线近似残差（双轴大误差下的法向对拉）；
-         · 不需要 origin/ref 同步 ⟹ 起环姿态不一致、模式重入都不再有坑。
-       代价（必须一起处理）：
-         · 指令 = 实测 + Δ，磁编噪声会 1:1 进指令 → 静止时要有"小步不发"门限；
-         · 没有绝对锚点，编码器卡死时会一直走 → 必须给累计行程上限；
-         · 等效位置增益 ≈ 1+kp（弦项自身已是 1 倍），kp 要按 A 的口径重新定。
-
-    符号（2026-11-10 更正为"符号无关"表述）：
-        k 的定义是 Δcounts = k·Δl，所以 k>0 ⇒ counts 增大是放绳（绳变长）、
-        k<0 ⇒ counts 增大是收绳。k 的符号 = 硬件收放方向，由台架点动判定，
-        位置环**不假设**它是正是负：J_i = −k_i·R_i 自带方向，两种结构的输出
-        都随 k 的符号整体翻转，因此只要 k 与硬件一致就不会反。
-        位置环不需要 trim_sign（那是给没有雅可比的三个力控模式用的），
-        但不变量仍然成立：sign(trim_sign_i) = −sign(k_i)，两者以同一次点动为准。
-
-    θ_model = θ_rel + δ 全链只校正一次；角度接口一律 deg，rad 转换仅在出口前一处。
-
-    对应 C 结构（追加到 v1 结构体之后）：
-        typedef struct {
-            float k_counts_per_m[3];   /* M27+i 收放系数，counts/m，符号=硬件方向 */
-            float zero_offset_deg[2];  /* δr, δp：基线零位对应的模型角偏移，deg */
-        } wrist_calib_t;
-
-        typedef struct {               /* 位置环 PID 状态（C 里放静态区） */
-            float integ_deg[2];        /* ∫e dt，deg·s */
-            float d_filt_deg_s[2];     /* 一阶滤波后的 −dθ_fb/dt，deg/s */
-            float prev_fb_deg[2];
-            uint8_t primed;
-        } wrist_pid_state_t;
-
-        /* 返回 status 标志位（FLAG_*）；有硬错误标志时 out 不可用且不发送 */
-        int wrist_control_step_pid_c(const wrist_control_params_t *p,
-                                     const wrist_calib_t *calib,
-                                     wrist_pid_state_t *st,
-                                     float roll_deg, float pitch_deg,
-                                     float roll_tgt_deg, float pitch_tgt_deg,
-                                     float dt, uint8_t feedforward,
-                                     const int32_t base_counts[3],
-                                     int32_t out[3]);
-        /* 旧接口（= ki=kd=0 的变体 A），保留给老调用点与 golden 测试 */
-        int wrist_control_step_model_c(...);
+    int wrist_control_step_pid_c(const wrist_control_params_t *p,
+                                 const wrist_calib_t *calib,
+                                 wrist_pid_state_t *st,
+                                 float roll_deg, float pitch_deg,
+                                 float roll_tgt_deg, float pitch_tgt_deg,
+                                 float dt, uint8_t feedforward,
+                                 const int32_t base_counts[3],
+                                 int32_t out[3]);
 """
 
 from __future__ import annotations
@@ -214,6 +207,8 @@ K_NOMINAL_ABS = tuple(COUNTS_PER_REV / (2.0 * math.pi * r) for r in SPOOL_RADIUS
 # （mmhand_scope._cl_tick 传给 wrist_control_step_pid 的 roll 参数，
 #   以及 _force_geo 求 R/n̂ 时）。这样单元测试仍是模型口径。
 # 台架结论（2026-11-19）：位置环 roll 目标 −2° 却朝 +2° 走 → ROLL 取 −1；PITCH 已验证正确，保持 +1。
+# 12 月 11 日 M27 直控记录的速度/位置误差中值。仅用于离线分析和界面提示。
+SERVO_LEAD_GAIN_S = 9.8
 MODEL_AXIS_SIGN = (-1.0, 1.0)         # (ROLL, PITCH)
 
 
@@ -275,7 +270,8 @@ def wrist_control_step_pid(p: WristControlParams,
                            pitch_enabled: bool = True,
                            ref_roll_deg: float | None = None,
                            ref_pitch_deg: float | None = None,
-                           chord_from_fb: bool = False) -> tuple:
+                           chord_from_fb: bool = False,
+                           measured_geometry: bool = False) -> tuple:
     """位置环一拍：可选模型前馈 + 关节角域 PID（经当前雅可比折算到 counts）。
 
     两种结构（同一份代码，只差基准）：
@@ -340,11 +336,14 @@ def wrist_control_step_pid(p: WristControlParams,
         pt = max(pt, LOW_PITCH_LIMIT_DEG)
         flags |= FLAG_LOW_PITCH
 
-    # 反馈角钳入模型行程（不钳入目标域：限幅是目标的安全约束，不是反馈的）。
-    rf = clampf(roll_deg, RANGE_DEG[ROLL][0], RANGE_DEG[ROLL][1])
-    pf = clampf(pitch_deg, RANGE_DEG[PITCH][0], RANGE_DEG[PITCH][1])
-    if rf != roll_deg or pf != pitch_deg:
-        flags |= FLAG_FEEDBACK_CLAMPED
+    # 混合模式已对实测姿态完成力封闭和行程校验，角度绳和复位绳使用相同的 R。
+    # 纯位置环保持原反馈范围，两个模式的目标限幅均不变。
+    rf, pf = roll_deg, pitch_deg
+    if not measured_geometry:
+        rf = clampf(roll_deg, RANGE_DEG[ROLL][0], RANGE_DEG[ROLL][1])
+        pf = clampf(pitch_deg, RANGE_DEG[PITCH][0], RANGE_DEG[PITCH][1])
+        if rf != roll_deg or pf != pitch_deg:
+            flags |= FLAG_FEEDBACK_CLAMPED
 
     # deg → rad 仅此一处（目标/反馈/参考一并转换，θ_model = θ_rel + δ）。
     # 注意：本函数收的是**模型角**；UI/硬件角 → 模型角的换算在调用方
@@ -421,6 +420,20 @@ def wrist_control_step_pid(p: WristControlParams,
     ff_roll = roll_enabled and p.ff_axes[ROLL]
     ff_pitch = pitch_enabled and p.ff_axes[PITCH]
     k_ff_roll, k_ff_pitch = p.ff_axis_gains or (p.k_ff, p.k_ff)
+
+    # ---- 逐轴绳长差（给前馈用）----
+    # 2.0/V3/V4 的单段几何把「整绳长」记在 `s_m[ROLL]`、`s_m[PITCH]` 恒为 0，
+    # 所以 `s_m[PITCH]` 之差恒为 0 —— 分轴前馈会**静默失效**。
+    # 正确做法：沿单轴走到目标、另一轴保持反馈处求一次值，取总长差。
+    def _len_m(out_one, cable):
+        return out_one.s_m[ROLL][cable] + out_one.s_m[PITCH][cable]
+
+    _need_axis_probe = ff_roll or ff_pitch
+    out_r_only = wrist_eval(t_r, fb_p) if (_need_axis_probe and ff_roll) else None
+    out_p_only = wrist_eval(fb_r, t_p) if (_need_axis_probe and ff_pitch) else None
+    for probe in (out_r_only, out_p_only):
+        if probe is not None and not probe.math_valid:
+            return None, flags | FLAG_GEOM_INVALID
     for i in range(MOTOR_COUNT):
         k_i = calib.k_counts_per_m[i]
         dth_r, dth_p = corrections[0 if p.cable_pi is None else i]
@@ -430,9 +443,11 @@ def wrist_control_step_pid(p: WristControlParams,
         if feedforward:
             dl = 0.0
             if ff_roll:
-                dl += out_t.s_m[ROLL][i] - out_ref.s_m[ROLL][i]
+                dl += _len_m(out_r_only, i) - _len_m(out_ref, i)
             if ff_pitch:
-                dl += out_t.s_m[PITCH][i] - out_ref.s_m[PITCH][i]
+                # roll 已到目标时再走 pitch，两段之和 = 总长差（对单段几何精确）
+                dl += (_len_m(out_p_only, i) if out_r_only is None
+                       else _len_m(out_t, i) - _len_m(out_r_only, i))
             base = p.origin[i] + k_i * dl
             delta_c = 0.0
             if roll_enabled:
@@ -448,9 +463,12 @@ def wrist_control_step_pid(p: WristControlParams,
             dp = 0.0
             if chord_from_fb:
                 if ff_roll:
-                    dr += k_ff_roll * k_i * (out_t.s_m[ROLL][i] - out_fb.s_m[ROLL][i])
+                    dr += k_ff_roll * k_i * (_len_m(out_r_only, i) - _len_m(out_fb, i))
                 if ff_pitch:
-                    dp += k_ff_pitch * k_i * (out_t.s_m[PITCH][i] - out_fb.s_m[PITCH][i])
+                    _dlp = (_len_m(out_p_only, i) - _len_m(out_fb, i)
+                            if out_r_only is None
+                            else _len_m(out_t, i) - _len_m(out_r_only, i))
+                    dp += k_ff_pitch * k_i * _dlp
             if roll_enabled:
                 dr += -k_i * out_fb.r_m[ROLL][i] * (dth_r * d2r)
             if pitch_enabled:
@@ -463,8 +481,14 @@ def wrist_control_step_pid(p: WristControlParams,
         elif chord_from_fb:
             # 变体 C：每拍从**当前位姿**重算弦（不是从起环的 ref），
             # 基准同样是本拍实测。e=0 时 dl=0，输出就是实测（原地保持）。
-            dl_r = out_t.s_m[ROLL][i] - out_fb.s_m[ROLL][i] if ff_roll else 0.0
-            dl_p = out_t.s_m[PITCH][i] - out_fb.s_m[PITCH][i] if ff_pitch else 0.0
+            dl_r = (_len_m(out_r_only, i) - _len_m(out_fb, i)) if ff_roll else 0.0
+            if ff_pitch:
+                # 先把 roll 走到目标、再走 pitch：两段之和 == 总长差（精确）
+                dl_p = (_len_m(out_p_only, i) - _len_m(out_fb, i)
+                        if out_r_only is None
+                        else _len_m(out_t, i) - _len_m(out_r_only, i))
+            else:
+                dl_p = 0.0
             if k_ff_roll == k_ff_pitch:
                 ff_counts = k_ff_roll * k_i * (dl_r + dl_p)
             else:
@@ -598,12 +622,19 @@ if __name__ == "__main__":
     out_b, fl_b = wrist_control_step_pid(q, calib, st, 0.0, 0.0, 0.0, 0.0, 0.01,
                                          feedforward=False, base_counts=base)
     assert out_b == base, out_b
-    # C) 纯 PID：ROLL 目标 +1° ⇒ 方向随 k 的符号整体翻转
+    # C) 纯 PID：ROLL 目标 +1° ⇒ 输出**随 k 的符号整体翻转**。
+    #    ⚠ 只能断言"翻转"，不能断言"往正方向走"：每个缆往哪边走由 J_i = −k_i·R_i
+    #    共同决定，而 R 的符号随几何版本变（V4 下 C2 的 roll 力臂是 +0.0317，
+    #    1.0 几何是 −0.0220 —— 符号相反，写死方向会随每次换几何而挂）。
     out_c, _ = wrist_control_step_pid(q, calib, st, 0.0, 0.0, 1.0, 0.0, 0.01,
                                       feedforward=False, base_counts=base)
     out_c2, _ = wrist_control_step_pid(q, calib_neg, st, 0.0, 0.0, 1.0, 0.0, 0.01,
                                        feedforward=False, base_counts=base)
-    assert out_c[1] > base[1] and out_c2[1] < base[1], (out_c, out_c2)
+    moved = [i for i in range(MOTOR_COUNT) if out_c[i] != base[i]]
+    assert moved, f"ROLL 目标 +1° 应当动至少一根缆，实际 {out_c}"
+    for i in moved:
+        assert (out_c[i] - base[i]) * (out_c2[i] - base[i]) < 0, (
+            f"cable {i} 在 k 换号后没有跟着翻转：{out_c} vs {out_c2}")
     # D) 积分：恒定 1° 误差下 ∫e 增长，修正量随之变大（用绝对位移比较，方向随 k）
     st.reset()
     o1, _ = wrist_control_step_pid(q, calib, st, 0.0, 0.0, 1.0, 0.0, 0.01,
