@@ -1,0 +1,36 @@
+# 本机环境、运行数据和构建产物
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+run_data/
+build/
+dist/
+*.egg-info/
+*.zip
+*.whl
+wheels/
+*.bak
+*.log
+# 设备配置、采集记录与本机凭据
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.csv
+*.jsonl
+wrist_calib*.json
+wrist_zero.json
+local_settings.json
+__pypackages__/
+tmp/
+output/
+exports/
+.DS_Store
+.idea/
+.vscode/

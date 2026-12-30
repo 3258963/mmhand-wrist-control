@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 480" width="1100" height="480" role="img" aria-labelledby="title description">
+  <title id="title">三绳腕部的走线和零位分配算例</title>
+  <desc id="description">C1 经腕环，C2 和 C3 经底座导向孔连接到掌部。模型零位预紧目标五牛时，三绳分别承担 4.762、1.019、1.132 牛。</desc>
+  <style>
+    text {font-family:"Segoe UI","Microsoft YaHei","Noto Sans CJK SC",sans-serif; fill:#123745; font-size:18px}
+    .title {font-size:23px; font-weight:700}
+    .small {font-size:16px; fill:#45616c}
+    .id {fill:white; font-size:17px; font-weight:650; text-anchor:middle}
+    .value {font-family:Consolas,monospace; font-size:18px; font-weight:600}
+    .series {stroke-linecap:round; stroke-linejoin:round; fill:none; stroke-width:6}
+    .node {fill:#fff; stroke-width:4}
+  </style>
+  <rect x="1" y="1" width="1098" height="478" rx="18" fill="#f5f9f8" stroke="#cadfda"/>
+  <path d="M452 28V452" stroke="#cadfda"/>
+  <text x="32" y="46" class="title">V4 · 绳路示意</text>
+  <text x="32" y="74" class="small">从电机向上看三根绳如何连到手掌</text>
+  <g stroke="#a6c2c5" stroke-width="1.5">
+    <path d="M88 141L102 104Q104 96 115 96H287Q297 96 300 104L314 141Z" fill="#dde9ed"/>
+    <rect x="140" y="187" width="122" height="45" rx="21" fill="#d5e9e2"/>
+    <rect x="102" y="273" width="198" height="39" rx="7" fill="#e1e9ee"/>
+  </g>
+  <g fill="none" stroke="#9fb9bf" stroke-dasharray="4 4" stroke-width="1.5">
+    <path d="M311 121H327M262 210H327M300 293H327M294 389H327"/>
+  </g>
+  <g class="series">
+    <path d="M131 381L280 304V278L290 135" stroke="#326bad"/>
+    <path d="M271 381L122 304V278L112 135" stroke="#f5f9f8" stroke-width="13"/>
+    <path d="M271 381L122 304V278L112 135" stroke="#bb601e"/>
+    <path d="M201 381V135" stroke="#f5f9f8" stroke-width="13"/>
+    <path d="M201 381V135" stroke="#00796b"/>
+  </g>
+  <g class="node">
+    <g stroke="#00796b"><circle cx="201" cy="136" r="6"/><circle cx="201" cy="197" r="6"/><circle cx="201" cy="223" r="6"/><circle cx="201" cy="279" r="6"/></g>
+    <g stroke="#326bad"><circle cx="290" cy="136" r="6"/><circle cx="280" cy="279" r="6"/><circle cx="280" cy="305" r="6"/></g>
+    <g stroke="#bb601e"><circle cx="112" cy="136" r="6"/><circle cx="122" cy="279" r="6"/><circle cx="122" cy="305" r="6"/></g>
+  </g>
+  <g font-weight="700" text-anchor="middle">
+    <text x="112" y="122">C3</text><text x="201" y="122">C1</text><text x="290" y="122">C2</text>
+  </g>
+  <rect x="101" y="372" width="60" height="35" rx="6" fill="#326bad"/>
+  <rect x="171" y="372" width="60" height="35" rx="6" fill="#00796b"/>
+  <rect x="241" y="372" width="60" height="35" rx="6" fill="#bb601e"/>
+  <text class="id" x="131" y="395">M28</text><text class="id" x="201" y="395">M27</text><text class="id" x="271" y="395">M29</text>
+  <text x="336" y="127">掌部</text><text x="336" y="216">腕环</text><text x="336" y="299">底座</text><text x="336" y="395">电机</text>
+  <text class="small" x="32" y="451">圆点表示部分导向点，投影交叉处不相连。</text>
+  <text x="486" y="46" class="title">同一姿态，两种控制目标</text>
+  <text x="486" y="74" class="small">模型零位 · 各绳示例范围 0.5 至 29 N · 横条单位 N</text>
+  <rect x="486" y="108" width="16" height="14" rx="3" fill="#a3bfc5"/>
+  <text x="511" y="121" class="small">张紧目标 5 N</text>
+  <rect x="697" y="108" width="16" height="14" rx="3" fill="#244e64"/>
+  <text x="722" y="121" class="small">ROLL 力矩 +0.1 N·m，预紧下限 3 N</text>
+  <g stroke="#d6e3e6" stroke-dasharray="4 4">
+    <path d="M574 142V385M734 142V385M894 142V385"/>
+  </g>
+  <g text-anchor="middle">
+    <text x="574" y="408" class="small">0</text><text x="734" y="408" class="small">5</text><text x="894" y="408" class="small">10</text>
+  </g>
+  <g font-weight="700">
+    <text x="496" y="188">C1</text><text x="496" y="271">C2</text><text x="496" y="354">C3</text>
+  </g>
+  <g fill="#a3bfc5">
+    <rect x="574" y="158" width="152.384" height="17" rx="4"/>
+    <rect x="574" y="241" width="32.608" height="17" rx="4"/>
+    <rect x="574" y="324" width="36.224" height="17" rx="4"/>
+  </g>
+  <rect x="574" y="184" width="322.784" height="17" rx="4" fill="#00796b"/>
+  <rect x="574" y="267" width="16" height="17" rx="4" fill="#326bad"/>
+  <rect x="574" y="350" width="129.152" height="17" rx="4" fill="#bb601e"/>
+  <text class="value" x="736" y="173">4.762</text><text class="value" x="907" y="199">10.087</text>
+  <text class="value" x="618" y="256">1.019</text><text class="value" x="600" y="282">0.500</text>
+  <text class="value" x="621" y="339">1.132</text><text class="value" x="714" y="365">4.036</text>
+  <text x="486" y="451" class="small">力矩模式会按需抬高预紧，本例得到 t = 10.623 N。</text>
+</svg>
