@@ -3,14 +3,19 @@
 格式：{"version":1,"k_counts_per_m":[k1,k2,k3],"zero_offset_deg":[δr,δp],
        "saved_at":"..."}（zero_offset_deg 可缺省=0；saved_at 仅溯源）。
 """
+
 import math
 
-from wrist_control_law import WristCalib, parse_wrist_calib
+from wrist.control.position import parse_wrist_calib
 
 
 def _valid():
-    return {"version": 1, "k_counts_per_m": [1e5, -2e5, 1.5e5],
-            "zero_offset_deg": [0.5, -0.2], "saved_at": "2026-10-25"}
+    return {
+        "version": 1,
+        "k_counts_per_m": [1e5, -2e5, 1.5e5],
+        "zero_offset_deg": [0.5, -0.2],
+        "saved_at": "2026-10-25",
+    }
 
 
 def test_valid():
@@ -23,12 +28,13 @@ def test_valid():
 def test_defaults_and_sign_kept():
     calib, err = parse_wrist_calib({"version": 1, "k_counts_per_m": [-1e5, -1e5, -1e5]})
     assert err is None
-    assert calib.zero_offset_deg == [0.0, 0.0]     # δ 可缺省
+    assert calib.zero_offset_deg == [0.0, 0.0]  # δ 可缺省
     assert all(k < 0 for k in calib.k_counts_per_m)  # 负 k（绕向）合法
 
 
 def test_rejects_missing_or_bad_version():
-    data = _valid(); del data["version"]
+    data = _valid()
+    del data["version"]
     calib, err = parse_wrist_calib(data)
     assert calib is None and "version" in err
     calib, err = parse_wrist_calib({**_valid(), "version": 2})
@@ -36,7 +42,8 @@ def test_rejects_missing_or_bad_version():
 
 
 def test_rejects_missing_k():
-    data = _valid(); del data["k_counts_per_m"]
+    data = _valid()
+    del data["k_counts_per_m"]
     calib, err = parse_wrist_calib(data)
     assert calib is None and "k_counts_per_m" in err
 

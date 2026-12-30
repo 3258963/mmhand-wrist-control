@@ -1,12 +1,13 @@
 """仅用模拟 DLL、模拟 COM 和手动时钟，禁止打开真实设备。"""
+
 import ctypes as ct
 from types import SimpleNamespace
 
 import pytest
 
-from znsv_app import ftdi_port as ft
-from znsv_app.crc16 import crc16
-from znsv_app.znsv import ZnsvTransmitter
+from wrist.hardware.znsv import ftdi_port as ft
+from wrist.hardware.znsv.crc16 import crc16
+from wrist.hardware.znsv.transmitter import ZnsvTransmitter
 
 
 class FakeD2xx:
@@ -72,8 +73,10 @@ class FakeD2xx:
 @pytest.fixture
 def rig(monkeypatch):
     lib = FakeD2xx()
-    ports = [SimpleNamespace(device="COM23", serial_number="00000000A", vid=0x403, pid=0x6001),
-             SimpleNamespace(device="COM24", serial_number="second", vid=0x403, pid=0x6001)]
+    ports = [
+        SimpleNamespace(device="COM23", serial_number="00000000A", vid=0x403, pid=0x6001),
+        SimpleNamespace(device="COM24", serial_number="second", vid=0x403, pid=0x6001),
+    ]
     monkeypatch.setattr(ft, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(ft.list_ports, "comports", lambda: ports)
     monkeypatch.setattr(ft, "_driver", lambda: lib)
@@ -82,24 +85,24 @@ def rig(monkeypatch):
 
 
 def connect():
-    return ft.open_tension_port(port="COM23", baudrate=600000, timeout=0, write_timeout=.1)
+    return ft.open_tension_port(port="COM23", baudrate=600000, timeout=0, write_timeout=0.1)
 
 
 def test_validated_com_session_reads_partial_responses_and_restores(rig):
     lib, _ = rig
-    t = 0.
+    t = 0.0
     sensor = ZnsvTransmitter(hz=200, serial_factory=ft.open_tension_port, clock=lambda: t)
     sensor.connect("COM23", 600000)
     assert lib.latency == 1
-    sensor._next_info = 10.
+    sensor._next_info = 10.0
     for i in range(2):
-        t = i * .005
+        t = i * 0.005
         sensor.poll()
         for j in range(4):
-            t += .0005
+            t += 0.0005
             answer = sensor.poll()
         assert answer == (0,) * 8
-        t += .0025
+        t += 0.0025
         sensor.poll()
         assert len(lib.tx) == i + 1
     stats = sensor.link_stats()
@@ -107,7 +110,7 @@ def test_validated_com_session_reads_partial_responses_and_restores(rig):
     assert stats["tension_rx_hz"] == 2 and stats["tension_target_hz"] == 200
     assert stats["tension_gap_max_ms"] == 5 and stats["tension_rtt_p95_ms"] == 2
     assert lib.calls.count("FT_Purge") == 1
-    t += 2.
+    t += 2.0
     assert sensor.link_stats()["tension_rx_hz"] == 0
     sensor.disconnect()
     sensor.disconnect()
@@ -118,8 +121,20 @@ def test_validated_com_session_reads_partial_responses_and_restores(rig):
     sensor.disconnect()
 
 
-@pytest.mark.parametrize("case", ["duplicate", "ambiguous", "empty", "busy", "wrong_com",
-                                  "no_device", "latency_mismatch", "io_error", "no_dll"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "duplicate",
+        "ambiguous",
+        "empty",
+        "busy",
+        "wrong_com",
+        "no_device",
+        "latency_mismatch",
+        "io_error",
+        "no_dll",
+    ],
+)
 def test_fallback_is_scoped_to_selected_port_and_releases_handles(rig, case, monkeypatch):
     lib, ports = rig
     if case == "duplicate":
@@ -139,8 +154,10 @@ def test_fallback_is_scoped_to_selected_port_and_releases_handles(rig, case, mon
     elif case == "io_error":
         lib.fail = "FT_SetTimeouts"
     elif case == "no_dll":
+
         def missing():
             raise OSError("unavailable")
+
         monkeypatch.setattr(ft, "_driver", missing)
     fallback = connect()
     assert fallback.port == "COM23" and fallback.baudrate == 600000 and fallback.fallback_reason

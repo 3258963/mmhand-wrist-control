@@ -9,10 +9,10 @@ import math
 
 import pytest
 
-import wrist_imp_tune as it
-
+import wrist.tuning.impedance as it
 
 # ---------------- 序列 ----------------
+
 
 def test_five_stages_and_duration():
     assert it.stage_count() == 5
@@ -28,7 +28,7 @@ def test_command_at_boundaries():
     assert it.command_at(8.5)[1] == "roll 回中"
     assert it.command_at(14.5)[1] == "roll −"
     assert it.command_at(20.5)[1] == "pitch +"
-    assert it.command_at(999.0)[1] == "pitch +"      # 越界夹到最后一档
+    assert it.command_at(999.0)[1] == "pitch +"  # 越界夹到最后一档
 
 
 def test_stage_targets_are_symmetric():
@@ -43,10 +43,18 @@ def test_summary_text_mentions_seconds():
 
 # ---------------- 指标 ----------------
 
+
 def _fake_data(alpha=1.0, os_deg=0.0, settle=0.5, tau_ratio=1.0, k=1.0):
     """造一份 5 档、每档 60 行的假数据（行间隔 0.1 s）。"""
-    data = {"t_s": [], "stage": [], "roll_deg": [], "pitch_deg": [],
-            "tau_roll": [], "tau_pitch": [], "alpha": []}
+    data = {
+        "t_s": [],
+        "stage": [],
+        "roll_deg": [],
+        "pitch_deg": [],
+        "tau_roll": [],
+        "tau_pitch": [],
+        "alpha": [],
+    }
     stg = it.stages()
     t = 0.0
     for s, (_n, _k, axis, tgt) in enumerate(stg):
@@ -85,6 +93,7 @@ def test_metrics_tau_ratio_near_one_when_unscaled():
 
 # ---------------- 规则 ----------------
 
+
 def _g(k=1.0, d=0.0, ff=0.0):
     return {"k": [k, k], "d": [d, d], "tau_ff": [ff, ff]}
 
@@ -92,14 +101,14 @@ def _g(k=1.0, d=0.0, ff=0.0):
 def test_saturation_lowers_k():
     m = it.metrics(_fake_data(alpha=0.5), 1.0, 1.0)
     new, notes, conv = it.tune(m, _g(k=1.0))
-    assert new["k"][0] == pytest.approx(0.75)      # 1.0 × 0.75
+    assert new["k"][0] == pytest.approx(0.75)  # 1.0 × 0.75
     assert conv is False
 
 
 def test_big_overshoot_raises_d():
     m = it.metrics(_fake_data(alpha=1.0, os_deg=40.0), 1.0, 1.0)
     new, _, _ = it.tune(m, _g(k=1.0, d=0.0))
-    assert new["d"][0] == pytest.approx(0.14 * 1.0 * 1.40)   # = 0.196
+    assert new["d"][0] == pytest.approx(0.14 * 1.0 * 1.40)  # = 0.196
 
 
 def test_mid_overshoot_gentler_d():

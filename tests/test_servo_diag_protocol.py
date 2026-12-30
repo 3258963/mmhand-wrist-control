@@ -15,14 +15,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "desktop"))
 
-from core.generated_upper_protocol import (  # noqa: E402
+from wrist.hardware.p4.generated_upper_protocol import (  # noqa: E402
     MOTOR_COUNT,
     PACKET_TYPE_SERVO_REGISTER,
     SERVO_REGISTER_READ_MAX_BYTES,
 )
-from core.protocol import (  # noqa: E402
+from wrist.hardware.p4.protocol import (  # noqa: E402
     parse_fault_status_packet,
     parse_servo_register_packet,
 )
@@ -45,7 +44,7 @@ def _fault_payload(fault_bitmap: int, loads, hardware_status) -> bytes:
     return out
 
 
-def check_overload_thresholds_reachable() -> None:
+def test_overload_thresholds_reachable() -> None:
     """过载阈值必须能被 10 bit 负载触发，否则保护形同关闭。"""
     for name, threshold in OVERLOAD_THRESHOLDS.items():
         assert 0 < threshold <= SERVO_LOAD_MAGNITUDE_MAX, (
@@ -54,7 +53,7 @@ def check_overload_thresholds_reachable() -> None:
         )
 
 
-def check_fault_packet_with_hardware_status() -> None:
+def test_fault_packet_with_hardware_status() -> None:
     """新版帧必须还原每路 65 号状态，且负载方向位不污染幅值。"""
     loads = [0] * MOTOR_COUNT
     loads[3] = 1023
@@ -76,7 +75,7 @@ def check_fault_packet_with_hardware_status() -> None:
     assert len(hardware_status) == MOTOR_COUNT
 
 
-def check_fault_packet_legacy_compat() -> None:
+def test_fault_packet_legacy_compat() -> None:
     """旧固件只发 4+60 字节时不能抛异常，硬件状态应全 0。"""
     payload = struct.pack(">I", 1) + b"\x00" * (MOTOR_COUNT * 2)
     parsed = parse_fault_status_packet(payload)
@@ -86,7 +85,7 @@ def check_fault_packet_legacy_compat() -> None:
     assert hardware_status == [0] * MOTOR_COUNT
 
 
-def check_servo_register_roundtrip() -> None:
+def test_servo_register_roundtrip() -> None:
     """0xF1 回执固定 4+8 字节；有效字节数由 len 决定。"""
     addr, length, status = 21, 3, 0
     raw = bytes([32, 32, 0]) + b"\x00" * (SERVO_REGISTER_READ_MAX_BYTES - 3)
@@ -103,7 +102,7 @@ def check_servo_register_roundtrip() -> None:
     assert data == bytes([32, 32, 0]), f"unexpected payload bytes {data!r}"
 
 
-def check_servo_register_rejects_bad_length() -> None:
+def test_servo_register_rejects_bad_length() -> None:
     """长度不符必须拒绝，避免上位机把截断帧当有效数据。"""
     short = bytes([5, 21, 3, 0]) + b"\x00" * 2
     assert parse_servo_register_packet(short) is None
@@ -111,18 +110,18 @@ def check_servo_register_rejects_bad_length() -> None:
     assert parse_servo_register_packet(over) is None
 
 
-def check_packet_id() -> None:
+def test_packet_id() -> None:
     """新增包号不得与既有协议冲突。"""
     assert PACKET_TYPE_SERVO_REGISTER == 0x1A
 
 
 def demo() -> None:
-    check_overload_thresholds_reachable()
-    check_fault_packet_with_hardware_status()
-    check_fault_packet_legacy_compat()
-    check_servo_register_roundtrip()
-    check_servo_register_rejects_bad_length()
-    check_packet_id()
+    test_overload_thresholds_reachable()
+    test_fault_packet_with_hardware_status()
+    test_fault_packet_legacy_compat()
+    test_servo_register_roundtrip()
+    test_servo_register_rejects_bad_length()
+    test_packet_id()
     print("servo diag protocol checks passed")
 
 

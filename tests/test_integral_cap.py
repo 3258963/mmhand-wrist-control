@@ -1,7 +1,8 @@
 """张力积分上限与方向相关的抗饱和。"""
+
 import pytest
 
-from wrist_force_law import (
+from wrist.control.force import (
     TENSION_I_TERM_LIM_COUNTS,
     WristForceV2Params,
     WristTensionParams,
@@ -20,6 +21,7 @@ def _run(e, lim, ticks=300, ms=MS, integ=0.0, resid=0.0):
 
 
 # ---------------- 基元行为 ----------------
+
 
 @pytest.mark.parametrize("sign", [-1, 1])
 def test_saturation_only_allows_unwinding(sign):
@@ -70,32 +72,63 @@ def test_unsaturated_integrates_both_small_and_large_errors():
 
 # ---------------- 参数类 ----------------
 
+
 def test_three_modes_accept_zero_cap():
     """填 0 不能再抛 ValueError（原来的校验要求 > 0）。"""
-    common = dict(kp=KP, ki=KI, trim_sign=(1, 1, 1), max_trim=5000.0,
-                  max_step=MS, f_max=25.0, deadband=0.05, i_term_lim=0.0)
+    common = dict(
+        kp=KP,
+        ki=KI,
+        trim_sign=(1, 1, 1),
+        max_trim=5000.0,
+        max_step=MS,
+        f_max=25.0,
+        deadband=0.05,
+        i_term_lim=0.0,
+    )
     t = WristTensionParams(f_target=(5.0, 5.0, 5.0), **common)
     assert t.i_term_lim == 0.0
     g = WristTightParams(t_target=15.0, null_dir=(0, 1, 0), **common)
     assert g.i_term_lim == 0.0
     v = WristForceV2Params(
-        tau_d=(0.0, 0.0), preload_n=5.0, kp=0.0, ki=0.0,
-        f_min=0.2, r_m=(1, 0, 0), null_dir=(0, 1, 0),
-        kp_inner=KP, ki_inner=KI,
-        **{k: x for k, x in common.items() if k not in ("kp", "ki")})
+        tau_d=(0.0, 0.0),
+        preload_n=5.0,
+        kp=0.0,
+        ki=0.0,
+        f_min=0.2,
+        r_m=(1, 0, 0),
+        null_dir=(0, 1, 0),
+        kp_inner=KP,
+        ki_inner=KI,
+        **{k: x for k, x in common.items() if k not in ("kp", "ki")},
+    )
     assert v.i_term_lim == 0.0
 
 
 def test_default_cap_matches_module_constant():
     """不显式传时使用模块常量（当前 5 counts）。"""
-    p = WristTensionParams(f_target=(5.0, 5.0, 5.0), kp=KP, ki=KI,
-                           trim_sign=(1, 1, 1), max_trim=5000.0, max_step=MS,
-                           f_max=25.0, deadband=0.05)
+    p = WristTensionParams(
+        f_target=(5.0, 5.0, 5.0),
+        kp=KP,
+        ki=KI,
+        trim_sign=(1, 1, 1),
+        max_trim=5000.0,
+        max_step=MS,
+        f_max=25.0,
+        deadband=0.05,
+    )
     assert p.i_term_lim == pytest.approx(TENSION_I_TERM_LIM_COUNTS)
 
 
 def test_negative_cap_still_rejected():
     with pytest.raises(ValueError):
-        WristTensionParams(f_target=(5.0, 5.0, 5.0), kp=KP, ki=KI,
-                           trim_sign=(1, 1, 1), max_trim=5000.0, max_step=MS,
-                           f_max=25.0, deadband=0.05, i_term_lim=-1.0)
+        WristTensionParams(
+            f_target=(5.0, 5.0, 5.0),
+            kp=KP,
+            ki=KI,
+            trim_sign=(1, 1, 1),
+            max_trim=5000.0,
+            max_step=MS,
+            f_max=25.0,
+            deadband=0.05,
+            i_term_lim=-1.0,
+        )

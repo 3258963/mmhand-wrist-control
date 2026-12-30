@@ -15,22 +15,30 @@
 
 import pytest
 
-import wrist_autotune as at
+import wrist.tuning.tension as at
 
 
 def _mk(os_up=0.0, os_dn=0.0, ss=0.0, r03=1.0, r05=1.0):
     """造一份两档阶跃 + 0.3/0.5 Hz 正弦的指标（三缆同值）。"""
+
     def cab(v):
         return [{"cable": i + 1, **v} for i in range(3)]
+
     return [
-        {"stage": 1, "kind": "step", "hz": 0.0,
-         "cables": cab({"overshoot": os_up, "ss_err": ss, "ok": True})},
-        {"stage": 2, "kind": "step", "hz": 0.0,
-         "cables": cab({"overshoot": os_dn, "ss_err": -ss, "ok": True})},
-        {"stage": 6, "kind": "sine", "hz": 0.3,
-         "cables": cab({"ratio": r03, "lag_deg": 30.0})},
-        {"stage": 8, "kind": "sine", "hz": 0.5,
-         "cables": cab({"ratio": r05, "lag_deg": 55.0})},
+        {
+            "stage": 1,
+            "kind": "step",
+            "hz": 0.0,
+            "cables": cab({"overshoot": os_up, "ss_err": ss, "ok": True}),
+        },
+        {
+            "stage": 2,
+            "kind": "step",
+            "hz": 0.0,
+            "cables": cab({"overshoot": os_dn, "ss_err": -ss, "ok": True}),
+        },
+        {"stage": 6, "kind": "sine", "hz": 0.3, "cables": cab({"ratio": r03, "lag_deg": 30.0})},
+        {"stage": 8, "kind": "sine", "hz": 0.5, "cables": cab({"ratio": r05, "lag_deg": 55.0})},
     ]
 
 
@@ -40,20 +48,20 @@ def _g(kp=15.0, ki=15.0, itl=20.0, kd=0.0):
 
 def test_big_overshoot_lowers_kp_and_adds_d():
     new, notes, conv = at.tune(_mk(os_up=60), _g(kp=20.0))
-    assert new["kp"][0] == pytest.approx(16.0)     # 20×0.80
+    assert new["kp"][0] == pytest.approx(16.0)  # 20×0.80
     assert new["kd"][0] == pytest.approx(0.04)
     assert conv is False
 
 
 def test_mid_overshoot_gentler():
     new, _, _ = at.tune(_mk(os_up=40), _g(kp=20.0))
-    assert new["kp"][0] == pytest.approx(17.6)     # 20×0.88
+    assert new["kp"][0] == pytest.approx(17.6)  # 20×0.88
     assert new["kd"][0] == pytest.approx(0.02)
 
 
 def test_low_overshoot_raises_kp_when_ratio_short():
     new, _, _ = at.tune(_mk(os_up=8, r03=0.85), _g(kp=12.0))
-    assert new["kp"][0] == pytest.approx(13.2)     # 12×1.10
+    assert new["kp"][0] == pytest.approx(13.2)  # 12×1.10
 
 
 def test_low_overshoot_keeps_kp_when_ratio_ok():
@@ -64,18 +72,18 @@ def test_low_overshoot_keeps_kp_when_ratio_ok():
 
 def test_steady_error_raises_integral_limit():
     new, _, _ = at.tune(_mk(os_up=20, ss=8.0), _g(itl=15.0))
-    assert new["itl"][0] == pytest.approx(21.0)    # 15×1.4
+    assert new["itl"][0] == pytest.approx(21.0)  # 15×1.4
 
 
 def test_big_steady_error_also_raises_ki():
     new, _, _ = at.tune(_mk(os_up=20, ss=12.0), _g(itl=15.0, ki=15.0))
     assert new["itl"][0] == pytest.approx(21.0)
-    assert new["ki"][0] == pytest.approx(17.25)    # 15×1.15
+    assert new["ki"][0] == pytest.approx(17.25)  # 15×1.15
 
 
 def test_small_steady_error_releases_integral():
     new, _, _ = at.tune(_mk(os_up=20, ss=1.0), _g(itl=40.0))
-    assert new["itl"][0] == pytest.approx(36.0)    # 40×0.9
+    assert new["itl"][0] == pytest.approx(36.0)  # 40×0.9
 
 
 def test_bounds_are_respected():
@@ -107,5 +115,5 @@ def test_per_cable_independent():
             if c["cable"] == 3 and "overshoot" in c:
                 c["overshoot"] = 5.0
     new, notes, _ = at.tune(m, _g(kp=20.0))
-    assert new["kp"][0] < 20.0        # C1 降
-    assert new["kp"][2] == pytest.approx(20.0)   # C3 不动
+    assert new["kp"][0] < 20.0  # C1 降
+    assert new["kp"][2] == pytest.approx(20.0)  # C3 不动

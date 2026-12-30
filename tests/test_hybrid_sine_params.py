@@ -7,7 +7,7 @@
 本文件用 stub 直接调未绑定的 `_c1_test_override`，不建窗口；
 「张力行给一组完全不同的值」用来证明混合正弦不再读它。
 """
-import math
+
 import os
 import time
 
@@ -15,9 +15,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 
-import mmhand_scope as scope
-from wrist_control_law import WristControlParams
-from wrist_hybrid_control import C1TensionParams, HybridWristParams
+import wrist.ui.window as scope
+from wrist.control.hybrid import C1TensionParams, HybridWristParams
+from wrist.control.position import WristControlParams
 
 
 class _FakeCheck:
@@ -41,9 +41,22 @@ class _FakeEdit:
 
 def _params():
     return HybridWristParams(
-        WristControlParams(), 5.0, -10.0,
-        C1TensionParams(target_n=5.0, kp=5.0, ki=0.0, kd=0.0, ff_gain=0.0,
-                        max_step=5, travel=3000, i_limit=5, min_n=0.2, max_n=25.0))
+        WristControlParams(),
+        5.0,
+        -10.0,
+        C1TensionParams(
+            target_n=5.0,
+            kp=5.0,
+            ki=0.0,
+            kd=0.0,
+            ff_gain=0.0,
+            max_step=5,
+            travel=3000,
+            i_limit=5,
+            min_n=0.2,
+            max_n=25.0,
+        ),
+    )
 
 
 class _Stub:
@@ -56,14 +69,22 @@ class _Stub:
 
     def _in_gui_thread(self):
         return True
+
     _c1_test_override = scope.ScopeWindow._c1_test_override
 
     def __init__(self, auto=False, sine=True, **edits):
         base = {
-            "c1_pos_min_n": "0.2", "c1_pos_max_n": "25", "pos_limit": "25",
-            "c1_sine_amp": "3", "c1_sine_hz": "0.25", "c1_sine_phase": "0",
-            "c1_sine_sign": "1", "c1_auto_rounds": "3",
-            "ang_sine_hz": "0.2", "ang_sine_roll": "0", "ang_sine_pitch": "0",
+            "c1_pos_min_n": "0.2",
+            "c1_pos_max_n": "25",
+            "pos_limit": "25",
+            "c1_sine_amp": "3",
+            "c1_sine_hz": "0.25",
+            "c1_sine_phase": "0",
+            "c1_sine_sign": "1",
+            "c1_auto_rounds": "3",
+            "ang_sine_hz": "0.2",
+            "ang_sine_roll": "0",
+            "ang_sine_pitch": "0",
         }
         base.update({k: str(v) for k, v in edits.items()})
         self._c1_position_edits = {k: _FakeEdit(v) for k, v in base.items()}
@@ -90,6 +111,7 @@ def _at(stub, t_offset):
 
 # ---------------- 1. 参数独立性 ----------------
 
+
 def test_c1_sine_uses_hybrid_row_not_tension_row():
     """张力行说 99N/99Hz，混合行说 3N/0.25Hz → 必须用 3N/0.25Hz。"""
     s = _Stub()
@@ -102,7 +124,7 @@ def test_c1_sine_uses_hybrid_row_not_tension_row():
 def test_c1_sine_amplitude_from_hybrid_row():
     """四分之一周期处应达到 基值 + 幅度（=8 N），而不是基值+99。"""
     s = _Stub(c1_sine_amp="3", c1_sine_hz="0.25")
-    p2, *_ = _at(s, 0.25 / 0.25)          # 1 s = 1/4 周期
+    p2, *_ = _at(s, 0.25 / 0.25)  # 1 s = 1/4 周期
     assert p2.c1.target_n == pytest.approx(8.0, abs=1e-3)
 
 
@@ -127,6 +149,7 @@ def test_c1_sine_clamped_to_bounds():
 
 # ---------------- 2. 角度正弦 ----------------
 
+
 def test_angle_sine_off_keeps_targets():
     s = _Stub()
     p2, *_ = _at(s, 1.0)
@@ -136,7 +159,7 @@ def test_angle_sine_off_keeps_targets():
 
 def test_roll_sine_only():
     s = _Stub(ang_sine_roll="5", ang_sine_hz="0.2", ang_sine_pitch="0")
-    p2, *_ = _at(s, 0.25 / 0.2)           # 1/4 周期
+    p2, *_ = _at(s, 0.25 / 0.2)  # 1/4 周期
     assert p2.roll_target_deg == pytest.approx(10.0, abs=1e-3)
     assert p2.pitch_target_deg == pytest.approx(-10.0, abs=1e-6)
 
@@ -162,6 +185,7 @@ def test_angle_sine_respects_limit():
 
 
 # ---------------- 3. 与自动调参互斥 ----------------
+
 
 def test_auto_tune_ignores_sine_fields():
     """自动调参开着时走序列目标，不被正弦字段影响（这里 t≈0 → 第 0 档保持）。"""

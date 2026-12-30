@@ -8,11 +8,12 @@
   ① **验证边界不是随手画的** —— 四角必须可行、邻域外侧必须失败；
   ② 验证钳制本身（区内恒等、区外拉回、NaN 回中心）。
 """
+
 import math
 
 import pytest
 
-from wrist_model import (
+from wrist.geometry.model import (
     FORCE_CLOSURE_PITCH_DEG,
     FORCE_CLOSURE_ROLL_DEG,
     clamp_force_closure,
@@ -25,6 +26,7 @@ def _nd(roll_deg, pitch_deg):
 
 
 # ---------------- ① 边界校验 ----------------
+
 
 def test_four_corners_are_feasible():
     """可行域四角必须存在全正 n̂（钳到边界时模型仍可用）。"""
@@ -53,15 +55,16 @@ def test_far_outside_fails():
     # V4 实测确实无解的轴向点（注意可行域不是单调的：roll −120° 反而又有解，
     # 所以只取扫描确认过的三个点，不要按"越远越必然无解"推）。
     outside = [
-        (-110.0, 0.0),      # roll 更负
-        (90.0, 0.0),        # roll 更正
-        (0.0, -50.0),       # pitch 更低
+        (-110.0, 0.0),  # roll 更负
+        (90.0, 0.0),  # roll 更正
+        (0.0, -50.0),  # pitch 更低
     ]
     for r, p in outside:
         assert _nd(r, p) is None, f"包络外仍可行，说明模型退化: roll={r}, pitch={p}"
 
 
 # ---------------- ② 钳制行为 ----------------
+
 
 def test_inside_is_identity():
     for r_deg, p_deg in ((0.0, 0.0), (0.0, -10.0), (-10.0, 20.0), (5.0, -25.0)):
@@ -71,10 +74,17 @@ def test_inside_is_identity():
         assert p == pytest.approx(math.radians(p_deg))
 
 
-@pytest.mark.parametrize("r_deg,p_deg", [
-    # 2026-12-09：盒子已扩到整个工作域（±25 / −25…45），所以取盒外点
-    (30.0, 0.0), (-30.0, 0.0), (0.0, 50.0), (0.0, -30.0), (30.0, 50.0),
-])
+@pytest.mark.parametrize(
+    "r_deg,p_deg",
+    [
+        # 2026-12-09：盒子已扩到整个工作域（±25 / −25…45），所以取盒外点
+        (30.0, 0.0),
+        (-30.0, 0.0),
+        (0.0, 50.0),
+        (0.0, -30.0),
+        (30.0, 50.0),
+    ],
+)
 def test_outside_is_clamped_and_feasible(r_deg, p_deg):
     r, p, clamped = clamp_force_closure(math.radians(r_deg), math.radians(p_deg))
     assert clamped

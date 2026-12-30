@@ -3,10 +3,10 @@
 预热期（窗口<5）：输出=原值；窗口满：med=中值，ema += ALPHA·(med−ema)，
 ema 由预热期最后一个原值种子（不是由中值种子）。
 """
+
 import pytest
 
-from wrist_filter import (
-    ENCODER_COUNTS_PER_TURN,
+from wrist.feedback.filter import (
     FILTER_ALPHA,
     FILTER_MEDIAN_N,
     WristAxisFilter,
@@ -16,7 +16,7 @@ from wrist_filter import (
 
 def test_constants():
     assert FILTER_MEDIAN_N == 5
-    assert FILTER_ALPHA == pytest.approx(0.10)   # 2026-11-05 方案 B 上调
+    assert FILTER_ALPHA == pytest.approx(0.10)  # 2026-11-05 方案 B 上调
 
 
 def test_prewarm_passthrough():
@@ -29,7 +29,7 @@ def test_spike_rejected():
     f = WristAxisFilter()
     for _ in range(FILTER_MEDIAN_N - 1):
         f.update(100.0)
-    out = f.update(1000.0)   # 第 5 拍：中值窗口含尖峰，中值仍 100
+    out = f.update(1000.0)  # 第 5 拍：中值窗口含尖峰，中值仍 100
     assert out == pytest.approx(100.0)
 
 
@@ -38,7 +38,7 @@ def test_ema_converge():
     outs = [f.update(100.0) for _ in range(30)]
     assert outs[0] == 100.0
     for v in outs:
-        assert v == pytest.approx(100.0)   # 恒定输入输出恒定，无漂移
+        assert v == pytest.approx(100.0)  # 恒定输入输出恒定，无漂移
 
 
 def test_reset():
@@ -46,7 +46,7 @@ def test_reset():
     for _ in range(10):
         f.update(100.0)
     f.reset()
-    assert f.update(7000.0) == 7000.0   # 回到预热态
+    assert f.update(7000.0) == 7000.0  # 回到预热态
 
 
 def test_ema_seeded_by_last_prewarm_value():
@@ -60,6 +60,7 @@ def test_ema_seeded_by_last_prewarm_value():
 
 
 # ---------- unwrap_counts 过圈解绕（2026-10-28） ----------
+
 
 def test_unwrap_forward_wrap():
     """raw 上行过圈（16383→0）：解绕到 prev 所在圈，恢复连续表示。"""
@@ -100,12 +101,12 @@ def test_wrap_full_chain_continuous():
     rels = []
     samples = [base_raw + 10 * k for k in range(1, 31)] + [16600.0] * 200
     for x in samples:
-        raw = x % period   # 通道里看到的是绕回后的单圈 raw
+        raw = x % period  # 通道里看到的是绕回后的单圈 raw
         if out_prev is not None:
             raw = unwrap_counts(raw, out_prev)
         out_prev = filt.update(raw)
         rels.append(rel(deg(out_prev), deg(base_raw)))
 
     max_step = max(abs(b - a) for a, b in zip(rels, rels[1:]))
-    assert max_step < 0.2   # 单拍最大变化远小于半圈级跳变（旧链路 ~176°）
+    assert max_step < 0.2  # 单拍最大变化远小于半圈级跳变（旧链路 ~176°）
     assert rels[-1] == pytest.approx(300 * s, abs=0.01)

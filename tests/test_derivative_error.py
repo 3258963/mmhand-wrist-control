@@ -9,15 +9,18 @@
 | `Kd_v_f` | 速度阻尼：`Kd_v·舵机速度` | **减** |
 """
 
-import math
-
 import pytest
 
-from wrist_force_law import (D_TERM_MAX_FRAC, IncrPiState, WristTensionParams,
-                             tension_d_err_counts, wrist_tension_step)
-
+from wrist.control.force import (
+    D_TERM_MAX_FRAC,
+    IncrPiState,
+    WristTensionParams,
+    tension_d_err_counts,
+    wrist_tension_step,
+)
 
 # ---------------- 纯函数 ----------------
+
 
 def test_disabled_when_kd_zero():
     d, f = tension_d_err_counts(0.0, 1.0, 0.0, 0.01, 25.0)
@@ -26,8 +29,7 @@ def test_disabled_when_kd_zero():
 
 def test_basic_derivative_times_gain():
     """e 从 0 涨到 1 N，dt=10 ms → ė=100 N/s；kd=0.05 → 5·α（首拍滤波）。"""
-    d, f = tension_d_err_counts(0.05, 1.0, 0.0, 0.01, 25.0, d_filt_prev=0.0,
-                               alpha=1.0)
+    d, f = tension_d_err_counts(0.05, 1.0, 0.0, 0.01, 25.0, d_filt_prev=0.0, alpha=1.0)
     assert f == pytest.approx(100.0)
     assert d == pytest.approx(5.0)
 
@@ -58,10 +60,12 @@ def test_negative_clamped_too():
 
 
 def test_invalid_inputs_return_zero():
-    for args in ((0.05, float("nan"), 0.0, 0.01, 25.0),
-                 (0.05, 1.0, float("inf"), 0.01, 25.0),
-                 (0.05, 1.0, 0.0, 0.0, 25.0),          # dt=0
-                 (0.05, 1.0, 0.0, 0.01, 0.0)):         # max_step=0
+    for args in (
+        (0.05, float("nan"), 0.0, 0.01, 25.0),
+        (0.05, 1.0, float("inf"), 0.01, 25.0),
+        (0.05, 1.0, 0.0, 0.0, 25.0),  # dt=0
+        (0.05, 1.0, 0.0, 0.01, 0.0),
+    ):  # max_step=0
         d, f = tension_d_err_counts(*args)
         assert d == 0.0 and f == 0.0
 
@@ -76,10 +80,19 @@ def test_filter_state_carries_over():
 
 # ---------------- 与 PI 组合（行为） ----------------
 
+
 def _params(**kw):
-    base = dict(f_target=(2.0, 2.0, 2.0), kp=15.0, ki=0.0, trim_sign=(1, 1, 1),
-                max_trim=3000.0, f_max=30.0, deadband=0.0, max_step=200.0,
-                i_term_lim=10.0)
+    base = dict(
+        f_target=(2.0, 2.0, 2.0),
+        kp=15.0,
+        ki=0.0,
+        trim_sign=(1, 1, 1),
+        max_trim=3000.0,
+        f_max=30.0,
+        deadband=0.0,
+        max_step=200.0,
+        i_term_lim=10.0,
+    )
     base.update(kw)
     return WristTensionParams(**base)
 

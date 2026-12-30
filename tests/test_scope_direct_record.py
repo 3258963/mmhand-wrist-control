@@ -9,6 +9,7 @@
    旧实现按列尾对齐直接并排 → 同一行混进不同时刻的量（实测 12002 行里
    只有 1745 个不同时间戳）。
 """
+
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -19,20 +20,25 @@ import math
 import pytest
 from PySide6.QtWidgets import QApplication
 
-import mmhand_scope as scope
-import mmhand_scope_export as export
-from desktop.core import session_log
+import wrist.hardware.p4.transport as transport
+import wrist.paths as paths
+import wrist.recording.export as export
+import wrist.recording.export as exports
+import wrist.recording.safety as safety
+import wrist.settings as settings
+import wrist.ui.window as scope
+from wrist.recording import session_log
 
 
 @pytest.fixture
 def win(monkeypatch):
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(scope, "load_layout_json", lambda: {})
-    monkeypatch.setattr(scope, "safety_log", lambda *a, **kw: None)
+    monkeypatch.setattr(exports, "load_layout_json", lambda: {})
+    monkeypatch.setattr(safety, "safety_log", lambda *a, **kw: None)
     monkeypatch.setattr(session_log, "close_session_log", lambda: None)
     w = scope.ScopeWindow(default_port="COM_TEST")
     w.connected = w.armed = True
-    w.rx_thread = scope.SerialRxThread("COM_TEST", w.rx_queue)
+    w.rx_thread = transport.SerialRxThread("COM_TEST", w.rx_queue)
     w.last_servo_abs_all = [0] * 30
     w.targets = {27: 100, 28: 200, 29: 300}
     w._latest_t = 1.0
@@ -55,8 +61,8 @@ def test_direct_send_records_target_on_channel(win):
 
 
 def test_direct_row_writes_pos_speed_target_and_time(win, monkeypatch, tmp_path):
-    monkeypatch.setattr(scope, "DIRECT_LOG_ON", True)
-    monkeypatch.setattr(scope, "REPO_ROOT", tmp_path)
+    monkeypatch.setattr(settings, "DIRECT_LOG_ON", True)
+    monkeypatch.setattr(paths, "ROOT", tmp_path)
     win._send_direct_targets({27: 1234}, "DIRECT")
     # 即使显式启用了兼容表，单独使能和点动也不启动 CSV。
     win._direct_log_open()
@@ -90,8 +96,8 @@ def test_merged_export_aligns_by_timestamp_not_by_tail(monkeypatch, tmp_path):
     t_abs, v_abs = [0.0, 1.0, 2.0], [10.0, 20.0, 30.0]
     t_spd, v_spd = [0.5, 1.0, 1.5, 2.0], [100.0, 200.0, 300.0, 400.0]
     path = export.dump_csv_merged(
-        "merged.csv", ["abs", "speed"],
-        [("abs", t_abs, v_abs), ("speed", t_spd, v_spd)])
+        "merged.csv", ["abs", "speed"], [("abs", t_abs, v_abs), ("speed", t_spd, v_spd)]
+    )
     assert path is not None
 
     with path.open(encoding="utf-8-sig") as fh:
@@ -99,8 +105,12 @@ def test_merged_export_aligns_by_timestamp_not_by_tail(monkeypatch, tmp_path):
     assert [float(r["t_s"]) for r in rows] == [0.0, 0.5, 1.0, 1.5, 2.0]
     # 每个时间戳只填自己那一列，另一列留空 —— 绝不把别的时刻的值并进来
     assert [(r["abs"], r["speed"]) for r in rows] == [
-        ("10.00", ""), ("", "100.00"), ("20.00", "200.00"),
-        ("", "300.00"), ("30.00", "400.00")]
+        ("10.00", ""),
+        ("", "100.00"),
+        ("20.00", "200.00"),
+        ("", "300.00"),
+        ("30.00", "400.00"),
+    ]
 
 
 def test_merged_export_keeps_missing_values_blank(monkeypatch, tmp_path):

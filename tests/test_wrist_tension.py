@@ -3,12 +3,12 @@
 golden 值由六段常数独立预计算：零位 R(0)·f，f=(1,2,3) N
 → τ_roll=+0.007757 N·m，τ_pitch=−0.001524 N·m，f·n̂=3.7314 N。
 """
+
 import math
 
 import pytest
 
-from wrist_model import RANGE_DEG, ROLL
-from wrist_tension import (
+from wrist.feedback.tension import (
     TENSION_OK,
     TENSION_OVERLOAD,
     TENSION_SLACK,
@@ -71,8 +71,7 @@ def test_no_null_direction():
     2026-12-08 切 V3 时用的是 (−3°,+45°) 和更早的 (−25°,−25°)——两者在 V4 下
     都有零空间。V4 下 (60°,60°) 确实无解（域外，angle_in_range=False 但数学仍算）。
     """
-    ev = tension_evaluate([1.0, 2.0, 3.0], 10.0, make_cfg(),
-                          math.radians(60.0), math.radians(60.0))
+    ev = tension_evaluate([1.0, 2.0, 3.0], 10.0, make_cfg(), math.radians(60.0), math.radians(60.0))
     assert math.isnan(ev.preload_n)
     assert math.isfinite(ev.tau_roll_nm)
     assert math.isfinite(ev.tau_pitch_nm)
@@ -80,11 +79,11 @@ def test_no_null_direction():
 
 def test_config_validation():
     with pytest.raises(ValueError):
-        TensionConfig()                       # 缺 f_min/f_max：无默认值
+        TensionConfig()  # 缺 f_min/f_max：无默认值
     with pytest.raises(ValueError):
-        TensionConfig(f_min_n=1.0)            # 缺 f_max
+        TensionConfig(f_min_n=1.0)  # 缺 f_max
     with pytest.raises(ValueError):
-        TensionConfig(f_min_n=50.0, f_max_n=1.0)   # min>max
+        TensionConfig(f_min_n=50.0, f_max_n=1.0)  # min>max
     with pytest.raises(ValueError):
         TensionConfig(f_min_n=-1.0, f_max_n=10.0)  # 负下限
     cfg = TensionConfig(f_min_n=0.5, f_max_n=50.0)

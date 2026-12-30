@@ -3,19 +3,25 @@
 运行：.venv/Scripts/python tests/test_znsv.py（在仓库根目录）。
 2026-10-28 自最简控制器搭建工程 tests/test_znsv.py 搬运（仅改导入路径）。
 """
+
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from znsv_app.crc16 import crc16
-from znsv_app.znsv import (ZnsvTransmitter, build_read, build_write, channel_command_reg,
-                           parse_weights, temperature_c)
+from wrist.hardware.znsv.crc16 import crc16
+from wrist.hardware.znsv.transmitter import (
+    ZnsvTransmitter,
+    build_read,
+    build_write,
+    channel_command_reg,
+    temperature_c,
+)
 
-DOC_WRITE_ADDRESS = bytes.fromhex('01 06 00 1C 00 02 C9 CD')
-DOC_READ_CH1 = bytes.fromhex('01 03 00 00 00 02 C4 0B')
-DOC_CH1_ZERO = bytes.fromhex('01 06 00 28 00 01 C8 02')
-DOC_CH1_TARE = bytes.fromhex('01 06 00 28 00 02 88 03')
+DOC_WRITE_ADDRESS = bytes.fromhex("01 06 00 1C 00 02 C9 CD")
+DOC_READ_CH1 = bytes.fromhex("01 03 00 00 00 02 C4 0B")
+DOC_CH1_ZERO = bytes.fromhex("01 06 00 28 00 01 C8 02")
+DOC_CH1_TARE = bytes.fromhex("01 06 00 28 00 02 88 03")
 
 
 class FakeClock:
@@ -42,8 +48,8 @@ class FakeSerial:
         return len(packet)
 
     def read(self, n):
-        take = self._rx[:max(1, min(n, self.chunk))]
-        del self._rx[:len(take)]
+        take = self._rx[: max(1, min(n, self.chunk))]
+        del self._rx[: len(take)]
         self.in_waiting = len(self._rx)
         return bytes(take)
 
@@ -62,10 +68,10 @@ def simulator(weights, info=(620, 1, 8, 40), fail_first=0):
     def respond(request):
         counter[0] += 1
         if counter[0] <= fail_first:
-            return b''
+            return b""
         if request[1] == 3:
-            start = int.from_bytes(request[2:4], 'big')
-            count = int.from_bytes(request[4:6], 'big')
+            start = int.from_bytes(request[2:4], "big")
+            count = int.from_bytes(request[4:6], "big")
             if start == 0:
                 regs = []
                 for value in weights:
@@ -73,10 +79,11 @@ def simulator(weights, info=(620, 1, 8, 40), fail_first=0):
             else:
                 regs = list(info)
             regs = regs[:count]
-            data = b''.join(reg.to_bytes(2, 'big') for reg in regs)
+            data = b"".join(reg.to_bytes(2, "big") for reg in regs)
             payload = bytes((request[0], 3, len(data))) + data
-            return payload + crc16(payload).to_bytes(2, 'little')
+            return payload + crc16(payload).to_bytes(2, "little")
         return request  # FC06 回显
+
     return respond
 
 
@@ -85,7 +92,7 @@ def drive(sensor, rounds=4000):
         result = sensor.poll()
         if result is not None:
             return result
-    raise AssertionError('未在限定轮数内收到重量帧')
+    raise AssertionError("未在限定轮数内收到重量帧")
 
 
 def test_doc_examples():
@@ -98,20 +105,24 @@ def test_doc_examples():
     for bad in (0, 255, 256):
         try:
             build_read(bad, 0, 1)
-            raise AssertionError(f'地址 {bad} 应被拒绝')
+            raise AssertionError(f"地址 {bad} 应被拒绝")
         except ValueError:
             pass
     assert build_read(254, 0, 1)[0] == 254  # 广播地址允许
-    print('doc examples ok')
+    print("doc examples ok")
 
 
 def test_weights_and_info():
     weights = (184, 89674, -28, 0, -2147483648, 2147483647, 1, -1)
-    sensor = ZnsvTransmitter(address=1, hz=20, serial_factory=lambda **kw: FakeSerial(simulator(weights)),
-                             clock=FakeClock())
-    sensor.connect('FAKE', 115200)
+    sensor = ZnsvTransmitter(
+        address=1,
+        hz=20,
+        serial_factory=lambda **kw: FakeSerial(simulator(weights)),
+        clock=FakeClock(),
+    )
+    sensor.connect("FAKE", 115200)
     assert drive(sensor) == weights
-    assert sensor.sequence == 1 and sensor.error == ''
+    assert sensor.sequence == 1 and sensor.error == ""
     for _ in range(200):  # 间隙里应发出信息读
         sensor.poll()
         if sensor.info is not None:
@@ -119,14 +130,18 @@ def test_weights_and_info():
     assert sensor.info == (620, 1, 8, 40), sensor.info
     assert abs(sensor.temp_c - 7.0) < 1e-9
     assert abs(temperature_c(0) - (-55.0)) < 1e-9 and abs(temperature_c(1800) - 125.0) < 1e-9
-    print('weights/info ok')
+    print("weights/info ok")
 
 
 def test_write_queue_and_echo():
-    sensor = ZnsvTransmitter(address=1, hz=20, serial_factory=lambda **kw: FakeSerial(simulator((0,) * 8)),
-                             clock=FakeClock())
-    sensor.connect('FAKE', 115200)
-    sensor.submit_channel_command(1, 1, 'CH1 零点校准')
+    sensor = ZnsvTransmitter(
+        address=1,
+        hz=20,
+        serial_factory=lambda **kw: FakeSerial(simulator((0,) * 8)),
+        clock=FakeClock(),
+    )
+    sensor.connect("FAKE", 115200)
+    sensor.submit_channel_command(1, 1, "CH1 零点校准")
     sensor.submit_all_tare()
     for _ in range(6000):
         sensor.poll()
@@ -136,21 +151,25 @@ def test_write_queue_and_echo():
     assert DOC_CH1_ZERO in port_tx, port_tx
     assert build_write(1, 0x0026, 1) in port_tx, port_tx
     assert sensor.last_write is not None
-    print('write queue ok')
+    print("write queue ok")
 
 
 def test_timeout_recovery():
-    sensor = ZnsvTransmitter(address=1, hz=50, serial_factory=lambda **kw: FakeSerial(simulator((5,) * 8, fail_first=1)),
-                             clock=FakeClock())
-    sensor.connect('FAKE', 115200)
+    sensor = ZnsvTransmitter(
+        address=1,
+        hz=50,
+        serial_factory=lambda **kw: FakeSerial(simulator((5,) * 8, fail_first=1)),
+        clock=FakeClock(),
+    )
+    sensor.connect("FAKE", 115200)
     for _ in range(3000):
         sensor.poll()
         if sensor.timeouts >= 1:
             break
     assert sensor.timeouts == 1, sensor.timeouts
     assert drive(sensor) == (5,) * 8  # 超时后可恢复
-    assert sensor.error == ''         # 新帧清除错误
-    print('timeout recovery ok')
+    assert sensor.error == ""  # 新帧清除错误
+    print("timeout recovery ok")
 
 
 def test_shifted_frame_discards_tail_before_next_request():
@@ -162,21 +181,23 @@ def test_shifted_frame_discards_tail_before_next_request():
         nonlocal first
         if first:
             first = False
-            return b'\x00' + valid(request)
+            return b"\x00" + valid(request)
         return valid(request)
 
-    sensor = ZnsvTransmitter(hz=200, serial_factory=lambda **kw: FakeSerial(respond),
-                             clock=FakeClock())
-    sensor.connect('FAKE', 600000)
+    sensor = ZnsvTransmitter(
+        hz=200, serial_factory=lambda **kw: FakeSerial(respond), clock=FakeClock()
+    )
+    sensor.connect("FAKE", 600000)
     assert drive(sensor) == weights
     assert sensor.protocol_errors == 1 and sensor.timeouts == 0
 
 
 def test_idle_delay_respects_period_and_bus_silence():
     now = 10.0
-    sensor = ZnsvTransmitter(hz=200, serial_factory=lambda **kw: FakeSerial(simulator((0,) * 8)),
-                             clock=lambda: now)
-    sensor.connect('FAKE', 600000)
+    sensor = ZnsvTransmitter(
+        hz=200, serial_factory=lambda **kw: FakeSerial(simulator((0,) * 8)), clock=lambda: now
+    )
+    sensor.connect("FAKE", 600000)
     sensor._next_weights = now + 0.005
     sensor._next_info = now + 1.0
     sensor._next_send_at = now + 0.001
@@ -188,32 +209,35 @@ def test_idle_delay_respects_period_and_bus_silence():
 def test_exception_response():
     def responder(request):
         payload = bytes((1, 0x83, 0x02))
-        return payload + crc16(payload).to_bytes(2, 'little')
+        return payload + crc16(payload).to_bytes(2, "little")
 
-    sensor = ZnsvTransmitter(address=1, serial_factory=lambda **kw: FakeSerial(responder), clock=FakeClock())
-    sensor.connect('FAKE', 115200)
+    sensor = ZnsvTransmitter(
+        address=1, serial_factory=lambda **kw: FakeSerial(responder), clock=FakeClock()
+    )
+    sensor.connect("FAKE", 115200)
     for _ in range(600):
         sensor.poll()
-    assert sensor.protocol_errors >= 1 and '异常' in sensor.error
-    print('exception response ok')
+    assert sensor.protocol_errors >= 1 and "异常" in sensor.error
+    print("exception response ok")
 
 
 def test_disconnect_clears_writes():
-    sensor = ZnsvTransmitter(address=1, serial_factory=lambda **kw: FakeSerial(simulator((0,) * 8)),
-                             clock=FakeClock())
-    sensor.connect('FAKE', 115200)
+    sensor = ZnsvTransmitter(
+        address=1, serial_factory=lambda **kw: FakeSerial(simulator((0,) * 8)), clock=FakeClock()
+    )
+    sensor.connect("FAKE", 115200)
     sensor.submit_all_tare()
     assert len(sensor._writes) == 1
     sensor.disconnect()
     assert len(sensor._writes) == 0 and not sensor.connected
-    print('disconnect clears writes ok')
+    print("disconnect clears writes ok")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     test_doc_examples()
     test_weights_and_info()
     test_write_queue_and_echo()
     test_timeout_recovery()
     test_exception_response()
     test_disconnect_clears_writes()
-    print('all znsv checks passed')
+    print("all znsv checks passed")

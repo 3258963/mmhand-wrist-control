@@ -7,6 +7,7 @@
 - 未勾选电机：点动/回零/力控 trim 一律不下发；
 - 布局 JSON 的 cable_enable 恢复（blockSignals，不触发半程保存）。
 """
+
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -15,8 +16,12 @@ import threading
 
 import pytest
 
-import mmhand_scope as scope
-from desktop.core.protocol import (
+import wrist.control.coordinates as coordinates
+import wrist.hardware.p4.protocol as protocol
+import wrist.recording.export as exports
+import wrist.settings as settings
+import wrist.ui.window as scope
+from wrist.hardware.p4.protocol import (
     build_active_scope_cmd,
     build_motor_pos_abs_cmd,
     build_servo_reset_zero_cmd,
@@ -44,9 +49,10 @@ class _FakeSerial:
 @pytest.fixture
 def win():
     # 布局加载读用户真实存档：测试必须以空档启动，保证勾选态确定。
-    real_load = scope.load_layout_json
-    scope.load_layout_json = lambda: {}
+    real_load = exports.load_layout_json
+    exports.load_layout_json = lambda: {}
     from PySide6.QtWidgets import QApplication
+
     app = QApplication.instance() or QApplication([])
     w = scope.ScopeWindow(default_port="COM_TEST")
     yield w
@@ -55,7 +61,7 @@ def win():
     w._ramp_timer.stop()
     w._cl_timer.stop()
     w.close()
-    scope.load_layout_json = real_load
+    exports.load_layout_json = real_load
     app.processEvents()
 
 
@@ -70,7 +76,7 @@ def _arm_env(w):
     _set_online(w, (27, 28, 29))
     w.route_info["scan_state"] = 0
     w.last_servo_abs_all = [100] * 30
-    for m in scope.SERVO_TARGETS:
+    for m in settings.SERVO_TARGETS:
         w.channels[f"m{m}_abs"].buf.append(0, 100)
     w.status_info["multiturn_unknown"] = 0
     w.status_info["state"] = 1
@@ -110,14 +116,14 @@ def test_enable_scope_mask_follows_checks(win):
 def test_online_check_only_considers_enabled(win):
     _arm_env(win)
     win.cable_enable_checks[28].setChecked(False)
-    _set_online(win, (27, 29))          # M28 离线但未勾选 → 不应拦截
+    _set_online(win, (27, 29))  # M28 离线但未勾选 → 不应拦截
     win._on_enable_direct()
     assert "离线" not in win.ctrl_status.text()
     assert build_active_scope_cmd((1 << 27) | (1 << 29), 0, False) in win.rx_thread.frames
     win._admit_timer.stop()
     _set_online(win, (27, 29, 28))
     win.cable_enable_checks[28].setChecked(True)
-    _set_online(win, (29,))             # M27 勾选且离线 → 必须拦截
+    _set_online(win, (29,))  # M27 勾选且离线 → 必须拦截
     win._on_enable_direct()
     assert "离线" in win.ctrl_status.text()
     assert "M27" in win.ctrl_status.text()
@@ -137,7 +143,7 @@ def test_multiturn_zero_uses_enabled_mask(win):
 
 def test_send_motor_target_gated(win):
     _arm_env(win)
-    win.ramp_check.setChecked(False)    # 关斜坡：直发一帧便于断言
+    win.ramp_check.setChecked(False)  # 关斜坡：直发一帧便于断言
     win.targets = {27: 100, 28: 100, 29: 100}
     win.rx_thread.frames.clear()
     win.cable_enable_checks[29].setChecked(False)
@@ -167,9 +173,9 @@ def test_manual_target_accumulates_from_last_target(win):
     win.target_edits[27].setText("2000")
     win._send_manual_target(27, win.target_edits[27])
     # 2026-12-09：M27 的 DIRECT_SIGN 改为 −1（按 + 变收绳），位移方向随之反号。
-    assert win.targets[27] == 1000 + scope.direct_delta(27, 2000), win.targets
+    assert win.targets[27] == 1000 + coordinates.direct_delta(27, 2000), win.targets
     win._send_manual_target(27, win.target_edits[27])
-    assert win.targets[27] == 1000 + 2 * scope.direct_delta(27, 2000), win.targets
+    assert win.targets[27] == 1000 + 2 * coordinates.direct_delta(27, 2000), win.targets
     win.armed = False
 
 
@@ -181,7 +187,7 @@ def test_direct_within_step_twice_is_batch(win):
     win.step_combo.setCurrentText("1000")
     win.targets = {27: 100, 28: 100, 29: 100}
     win.rx_thread.frames.clear()
-    win._send_motor_target(27, 100 + 2000)      # |Δ| = 2000 = step*2 → 以前走 0xDE
+    win._send_motor_target(27, 100 + 2000)  # |Δ| = 2000 = step*2 → 以前走 0xDE
     assert len(win.rx_thread.frames) == 1
     assert win.rx_thread.frames[0][2] == 0xD3, win.rx_thread.frames
     expect = [100] * 30
@@ -198,10 +204,10 @@ def test_goto_zero_skips_unchecked(win):
     win._do_goto_zero({"motors": {"27": 1000, "28": 2000, "29": 3000}})
     frames = win.rx_thread.frames
     # 回零已改成**一帧 0xD3 批量**（逐帧 0xDE 会被固件按代际合并，只执行最后一台）
-    expect = [100] * 30          # _arm_env 的 ABS 快照基底
+    expect = [100] * 30  # _arm_env 的 ABS 快照基底
     expect[27], expect[28] = 1000, 2000
-    assert build_motor_pos_abs_cmd(expect) in frames   # M29 未勾选 → 保持 100
-    assert not any(f[2] == 0xDE for f in frames if len(f) > 2)   # 不应再有单电机帧
+    assert build_motor_pos_abs_cmd(expect) in frames  # M29 未勾选 → 保持 100
+    assert not any(f[2] == 0xDE for f in frames if len(f) > 2)  # 不应再有单电机帧
     assert "未勾选" in win.ctrl_status.text()
     win.armed = False
     win.ramp_check.setChecked(True)
@@ -214,17 +220,16 @@ def test_force_step_skips_unchecked(win):
     win._motor_origin = {27: 0, 28: 0, 29: 0}
     win._force_base = [0, 0, 0]
     win._force_trim = [0.0, 0.0, 0.0]
-    win.targets = dict.fromkeys(scope.SERVO_TARGETS)
-    for m in scope.SERVO_TARGETS:
+    win.targets = dict.fromkeys(settings.SERVO_TARGETS)
+    for m in settings.SERVO_TARGETS:
         win.channels[f"m{m}_abs"].buf.append(0, 0)
     win._cl_motor_on = frozenset({27, 28})
     win._apply_force_step([500, 600, 700], 3000)
     frames = win.rx_thread.frames
     # 出口已合并为一帧 0xD3（30 路绝对目标）：只应有批量帧
-    batch = [f for f in frames if f not in
-             (build_active_scope_cmd(0, 0, False),)]  # 排除使能流程帧
+    batch = [f for f in frames if f not in (build_active_scope_cmd(0, 0, False),)]  # 排除使能流程帧
     assert batch, "应有 0xD3 批量帧"
-    expect = [100] * 30          # _arm_env 的 ABS 快照基底
+    expect = [100] * 30  # _arm_env 的 ABS 快照基底
     expect[27], expect[28] = 500, 600
     assert build_motor_pos_abs_cmd(expect) in batch  # M29 未勾选 → 保持 100
     win._cl_motor_on = frozenset((27, 28, 29))
@@ -238,20 +243,22 @@ def test_layout_roundtrip(win, monkeypatch):
         return True
 
     # 写入函数已替换 → 临时摘掉 offscreen 守卫也不会触盘，只为走完数据组装分支
-    monkeypatch.setattr(scope, "save_layout_json", fake_save)
+    monkeypatch.setattr(exports, "save_layout_json", fake_save)
     monkeypatch.delenv("QT_QPA_PLATFORM", raising=False)
     win.cable_enable_checks[28].setChecked(False)
     win._save_layout()
     assert saved.get("cable_enable") == {"27": True, "28": False, "29": True}
 
     # 直接调 _load_layout 恢复：不走 __init__，避开用户真实存档
-    monkeypatch.setattr(scope, "load_layout_json",
-                        lambda: {"cable_enable": {"27": True, "28": False, "29": True}})
+    monkeypatch.setattr(
+        exports, "load_layout_json", lambda: {"cable_enable": {"27": True, "28": False, "29": True}}
+    )
     win._load_layout()
     assert win._motor_enabled(28) is False
     assert win._enabled_motor_mask() == (1 << 27) | (1 << 29)
     win.cable_enable_checks[28].setChecked(True)
     assert win._enabled_motor_mask() == ALL_MASK
+
 
 def test_scope_change_while_armed_preempts_goto_zero(win):
     _arm_env(win)
@@ -259,4 +266,4 @@ def test_scope_change_while_armed_preempts_goto_zero(win):
     win.cable_enable_checks[29].setChecked(False)
     assert not win.armed and win.estop_latched and win._lease_blocked
     win._do_goto_zero({"motors": {"27": 1000, "28": 2000, "29": 3000}})
-    assert win.rx_thread.frames == [scope.build_stop_cmd()]
+    assert win.rx_thread.frames == [protocol.build_stop_cmd()]

@@ -14,8 +14,7 @@ import math
 
 import pytest
 
-from wrist_force_law import tau_trim_step
-
+from wrist.control.force import tau_trim_step
 
 DT = 0.01
 
@@ -60,7 +59,7 @@ def test_deadband_stops_integration():
 def test_leak_decays_inside_deadband():
     """误差跨过死区后，修正量按 `leak` 自己退掉（漏积分），不留永久偏置。"""
     integ = 0.2
-    for _ in range(100):                       # 1 s
+    for _ in range(100):  # 1 s
         integ, trim = tau_trim_step(0.0, integ, 1.0, DT, 0.3, leak=0.1)
     assert trim < 0.2
     assert trim == pytest.approx(0.2 * (1 - 0.1 * DT) ** 100, rel=1e-6)
@@ -76,7 +75,7 @@ def test_nan_inputs_keep_state():
     """NaN/非法输入 → 原样返回，不污染状态。"""
     integ, trim = tau_trim_step(float("nan"), 0.1, 1.0, DT, 0.3)
     assert trim == 0.1 and integ == 0.1
-    integ, trim = tau_trim_step(0.1, 0.1, 1.0, 0.0, 0.3)   # dt=0
+    integ, trim = tau_trim_step(0.1, 0.1, 1.0, 0.0, 0.3)  # dt=0
     assert trim == 0.1
 
 
@@ -94,10 +93,9 @@ def test_converges_when_plant_can_deliver():
     """
     target, gain, leak = 0.2, 0.6, 0.1
     trim = 0.0
-    for _ in range(6000):                      # 60 s
+    for _ in range(6000):  # 60 s
         meas = gain * (target + trim)
-        trim, _ = tau_trim_step(target - meas, trim, 1.0, DT, 0.3, leak=leak,
-                                deadband=0.0)
+        trim, _ = tau_trim_step(target - meas, trim, 1.0, DT, 0.3, leak=leak, deadband=0.0)
     expect = target * (1 - gain) / (gain + leak)
     assert trim == pytest.approx(expect, abs=2e-3)
     # 补上了：残差显著小于"不补"时的 0.08
@@ -110,8 +108,7 @@ def test_pure_integration_reaches_exact():
     trim = 0.0
     for _ in range(6000):
         meas = gain * (target + trim)
-        trim, _ = tau_trim_step(target - meas, trim, 1.0, DT, 0.3, leak=0.0,
-                                deadband=0.0)
+        trim, _ = tau_trim_step(target - meas, trim, 1.0, DT, 0.3, leak=0.0, deadband=0.0)
     assert trim == pytest.approx(target / gain - target, abs=2e-3)
 
 

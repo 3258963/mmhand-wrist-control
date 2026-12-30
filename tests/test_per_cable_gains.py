@@ -15,12 +15,16 @@
 
 import pytest
 
-from wrist_force_law import (_per_cable, parse_per_cable,
-                             WristTensionParams, wrist_tension_step,
-                             IncrPiState)
-
+from wrist.control.force import (
+    IncrPiState,
+    WristTensionParams,
+    _per_cable,
+    parse_per_cable,
+    wrist_tension_step,
+)
 
 # ---------------- 解析 ----------------
+
 
 def test_single_value_broadcasts():
     assert parse_per_cable("15", 0.0, 0.0, 1e9) == [15.0, 15.0, 15.0]
@@ -66,6 +70,7 @@ def test_degenerate_lo_hi_accepts_single_point():
 
 # ---------------- 取值 ----------------
 
+
 def test_per_cable_prefers_list():
     assert _per_cable([1.0, 2.0, 3.0], 9.0, 1) == 2.0
 
@@ -80,10 +85,19 @@ def test_per_cable_bad_list_falls_back():
 
 # ---------------- 逐缆实际生效（行为测试） ----------------
 
+
 def _params(**kw):
-    base = dict(f_target=(5.0, 5.0, 5.0), kp=10.0, ki=0.0, trim_sign=(1, 1, 1),
-                max_trim=100000.0, f_max=30.0, deadband=0.0, max_step=100.0,
-                i_term_lim=100.0)
+    base = dict(
+        f_target=(5.0, 5.0, 5.0),
+        kp=10.0,
+        ki=0.0,
+        trim_sign=(1, 1, 1),
+        max_trim=100000.0,
+        f_max=30.0,
+        deadband=0.0,
+        max_step=100.0,
+        i_term_lim=100.0,
+    )
     base.update(kw)
     return WristTensionParams(**base)
 
@@ -140,8 +154,12 @@ def test_slots_clone_keeps_per_cable_fields():
     "一开正弦，三根缆都只看第一个参数"。
     这里锁住"按 slots 拷贝就能保全"这个前提。
     """
-    p = _params(kp3=[10.0, 10.0, 4.0], ki3=[1.0, 2.0, 3.0],
-                max_step3=[200.0, 200.0, 50.0], i_term_lim3=[25.0, 26.0, 27.0])
+    p = _params(
+        kp3=[10.0, 10.0, 4.0],
+        ki3=[1.0, 2.0, 3.0],
+        max_step3=[200.0, 200.0, 50.0],
+        i_term_lim3=[25.0, 26.0, 27.0],
+    )
     clone = WristTensionParams.__new__(WristTensionParams)
     for name in WristTensionParams.__slots__:
         setattr(clone, name, getattr(p, name, None))
@@ -164,4 +182,4 @@ def test_clone_still_drives_per_cable():
     clone.f_target = [3.0, 3.0, 3.0]
     st = IncrPiState()
     trim, _fl = wrist_tension_step(clone, st, [1.0, 1.0, 1.0], 0.0, 0.01)
-    assert trim == [20.0, 20.0, 8.0]        # 误差 2 N × [10,10,4]
+    assert trim == [20.0, 20.0, 8.0]  # 误差 2 N × [10,10,4]

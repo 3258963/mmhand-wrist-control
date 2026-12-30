@@ -17,8 +17,7 @@ import math
 
 import pytest
 
-from wrist_force_law import sine_target_step
-
+from wrist.control.force import sine_target_step
 
 BASE = (2.0, 2.0, 2.0)
 COMMON = (1, 1, 1)
@@ -77,8 +76,7 @@ def test_clamped_low():
 def test_zero_amplitude_is_constant():
     """`A=0` → 恒等于基值（用于"开测试但不动"验证）。"""
     for t in (0.0, 0.3, 1.1, 2.7):
-        assert sine_target_step(BASE, 0.0, 1.3, 0.7, t, COMMON, 0.0, 30.0) \
-            == [2.0, 2.0, 2.0]
+        assert sine_target_step(BASE, 0.0, 1.3, 0.7, t, COMMON, 0.0, 30.0) == [2.0, 2.0, 2.0]
 
 
 def test_negative_amplitude_uses_magnitude():
@@ -97,11 +95,22 @@ def test_frequency_scales_rate():
 def test_bad_inputs_return_empty():
     """非法输入 → 返回空表（调用方据此报错停环，而不是乱下目标）。"""
     assert sine_target_step(BASE, 1.0, 0.5, 0.0, 0.0, (1, 1), 0.0, 30.0) == []
-    assert sine_target_step(BASE, 1.0, 0.5, 0.0, 0.0, COMMON, 0.0, 30.0, ) != []
+    assert (
+        sine_target_step(
+            BASE,
+            1.0,
+            0.5,
+            0.0,
+            0.0,
+            COMMON,
+            0.0,
+            30.0,
+        )
+        != []
+    )
     assert sine_target_step((), 1.0, 0.5, 0.0, 0.0, (), 0.0, 30.0) == []
     assert sine_target_step(BASE, float("nan"), 0.5, 0.0, 0.0, COMMON, 0.0, 30.0) == []
-    assert sine_target_step((float("nan"), 2.0, 2.0), 1.0, 0.5, 0.0, 0.0,
-                            COMMON, 0.0, 30.0) == []
+    assert sine_target_step((float("nan"), 2.0, 2.0), 1.0, 0.5, 0.0, 0.0, COMMON, 0.0, 30.0) == []
 
 
 def test_lo_greater_than_hi_degenerates():

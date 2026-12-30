@@ -1,30 +1,19 @@
-"""`allocation_step` / `capacity_closed_form`（2026-11-23 闭式 α 内生）的测试。
+"""检查力矩方向、可实现比例、张力边界、预紧约束和分配算法的一致性。"""
 
-背景：3 缆 2 轴的能力集是**沿方向的凸集**，不是"每轴独立矩形"。
-旧实现按轴各自二分再各砍各的，双轴组合会高估能力 → 砍完仍不可行 → 误判停环。
-新实现沿目标方向闭式求 α，与论文算法 2 逐位等价。
-
-验收清单（对应 docs/力矩控制完整流程_最终版_20261122.md §9）：
-  1. R·f_d == α·τ*
-  2. f_min ≤ f_d,i ≤ f_max
-  3. τ=(0,−0.5) → α=1.0000, f_d=[8.718, 0.200, 0.384]
-  4. τ=(0,−1.5) → α=0.9622, f_d=[25.000, 0.200, 0.627]
-  5. τ=(0.2,−2.0) → α=0.6787（旧实现会停环）
-  6. 与论文算法 2 对比：α、t 差 < 1e-6
-  7. t_floor=20 → α 明显下降
-  8. t_floor=0 → 与"无下限"一致
-  9. alpha_cap=0.9 → 最多 90%
- 10. m_max=0（f_min/f_max 自相矛盾）→ None + 预紧不可行
-"""
 import math
 
 import pytest
 
-from wrist_model import positive_null_direction, wrist_eval
-from wrist_tda import (TDA_NO_NULL, TDA_PRELOAD_INFEASIBLE,
-                       TDA_PRELOAD_RAISED, allocation_step,
-                       allocate_torque_priority, capacity_closed_form,
-                       torque_capacity)
+from wrist.control.allocation import (
+    TDA_NO_NULL,
+    TDA_PRELOAD_INFEASIBLE,
+    TDA_PRELOAD_RAISED,
+    allocate_torque_priority,
+    allocation_step,
+    capacity_closed_form,
+    torque_capacity,
+)
+from wrist.geometry.model import positive_null_direction, wrist_eval
 
 FMIN, FMAX = 0.2, 25.0
 _OUT = wrist_eval(0.0, 0.0)
@@ -33,13 +22,13 @@ _N = tuple(positive_null_direction(0.0, 0.0))
 
 
 def _tau_of(f):
-    return (sum(_R[0][i] * f[i] for i in range(3)),
-            sum(_R[1][i] * f[i] for i in range(3)))
+    return (sum(_R[0][i] * f[i] for i in range(3)), sum(_R[1][i] * f[i] for i in range(3)))
 
 
 def _paper(tau_r, tau_p, fmin, fmax, t_floor=0.0, rounds=12):
     """论文算法 2（迭代解 2×2）作为参照实现。"""
     import numpy as np
+
     P = np.array([_R[0], _R[1], _N])
     Pi = np.linalg.inv(P)
     v = Pi @ np.array([tau_r, tau_p, 0.0])
@@ -50,8 +39,8 @@ def _paper(tau_r, tau_p, fmin, fmax, t_floor=0.0, rounds=12):
     it = 0
     while (np.any(f > fmax + 1e-9) or np.any(f < fmin - 1e-9)) and it < rounds:
         it += 1
-        h, l = int(np.argmax(f)), int(np.argmin(f))
-        A = np.array([[v[h], w[h]], [v[l], w[l]]])
+        high, low = int(np.argmax(f)), int(np.argmin(f))
+        A = np.array([[v[high], w[high]], [v[low], w[low]]])
         try:
             a, t = np.linalg.solve(A, np.array([fmax, fmin]))
         except np.linalg.LinAlgError:
@@ -61,6 +50,7 @@ def _paper(tau_r, tau_p, fmin, fmax, t_floor=0.0, rounds=12):
 
 
 # ---------------- 恒等式与边界 ----------------
+
 
 def test_identity_and_bounds():
     """R·f_d == α·τ*，且三缆全在界内（覆盖能力内/外/双轴）。"""
@@ -75,11 +65,7 @@ def test_identity_and_bounds():
 
 
 def test_full_torque_when_within_capacity():
-    """能力内：α=1 且与旧接口逐位一致。
-
-    2026-12-08：V3 的负 pitch 能力只有 ≈0.46 N·m，(0,−0.5) 已经**超能力**
-    （α=0.914），所以改用 V3 下确实在能力内的 (0.2,−0.6)（α=1）。
-    """
+    """目标在可行范围内时，两个接口都应完整实现请求。"""
     f_new, _fl, a, _info = allocation_step(_R, _N, 0.0, -0.2, 1.0, FMIN, FMAX)
     f_old, _fl2, a_old = allocate_torque_priority(_R, _N, 0.0, -0.2, 1.0, FMIN, FMAX)
     assert a == 1.0 and a_old == 1.0
@@ -87,7 +73,7 @@ def test_full_torque_when_within_capacity():
 
 
 def test_alpha_scaling_single_axis():
-    """超能力时沿方向缩 α（V3 数值）。"""
+    """超过能力时保持方向并缩小 α。"""
     f, fl, a, info = allocation_step(_R, _N, 0.0, -1.5, 1.0, FMIN, FMAX)
     assert a == pytest.approx(0.3090, abs=1e-4)
     assert all(FMIN - 1e-9 <= v <= FMAX + 1e-9 for v in f), f
@@ -108,8 +94,17 @@ def test_dual_axis_does_not_stop():
 
 def test_matches_paper_algorithm2():
     """与论文算法 2（迭代 2×2）逐位对比。"""
-    cases = ((0.0, -0.5), (0.0, -1.5), (0.0, -3.0), (0.1, -1.0),
-             (0.2, -0.6), (0.3, 0.2), (0.2, -2.0), (-0.3, -0.8), (0.15, 0.3))
+    cases = (
+        (0.0, -0.5),
+        (0.0, -1.5),
+        (0.0, -3.0),
+        (0.1, -1.0),
+        (0.2, -0.6),
+        (0.3, 0.2),
+        (0.2, -2.0),
+        (-0.3, -0.8),
+        (0.15, 0.3),
+    )
     for tr, tp in cases:
         f, _fl, a, info = allocation_step(_R, _N, tr, tp, 0.0, FMIN, FMAX)
         ref = _paper(tr, tp, FMIN, FMAX)
@@ -120,6 +115,7 @@ def test_matches_paper_algorithm2():
 
 
 # ---------------- 预紧下限 ----------------
+
 
 def test_floor_zero_equals_no_floor():
     f0, _f, a0, i0 = allocation_step(_R, _N, 0.0, -1.5, 0.0, FMIN, FMAX)
@@ -159,6 +155,7 @@ def test_contradictory_bounds_rejected():
 
 # ---------------- α 上限（安全系数） ----------------
 
+
 def test_alpha_cap_limits_torque():
     """αcap 生效：请求在能力内时，实际 α 被压到 αcap。
 
@@ -166,22 +163,21 @@ def test_alpha_cap_limits_torque():
     （真实 α=0.457 < 0.9），所以 αcap 不会成为瓶颈。改用能力内的
     (0,−0.2)（真实 α≈0.91 > 0.9）才能观察到 αcap 生效。
     """
-    f, _fl, a, _info = allocation_step(_R, _N, 0.0, -0.2, 1.0, FMIN, FMAX,
-                                       alpha_cap=0.9)
+    f, _fl, a, _info = allocation_step(_R, _N, 0.0, -0.2, 1.0, FMIN, FMAX, alpha_cap=0.9)
     assert a == pytest.approx(0.9)
     rt = _tau_of(f)
-    assert rt[1] == pytest.approx(-0.18, abs=1e-9)     # 0.9 × (−0.2)
+    assert rt[1] == pytest.approx(-0.18, abs=1e-9)  # 0.9 × (−0.2)
 
 
 def test_alpha_cap_not_binding_when_worse():
     """能力远小于请求时，αcap 不起作用（真实 α 更小）。"""
-    _f, _fl, a, _info = allocation_step(_R, _N, 0.0, -10.0, 1.0, FMIN, FMAX,
-                                        alpha_cap=0.9)
+    _f, _fl, a, _info = allocation_step(_R, _N, 0.0, -10.0, 1.0, FMIN, FMAX, alpha_cap=0.9)
     assert a == pytest.approx(0.0463, abs=1e-3)
     assert a < 0.9
 
 
 # ---------------- 闭式能力 vs 二分 ----------------
+
 
 def test_capacity_matches_bisection():
     """闭式与旧二分（torque_capacity）在四轴向上一致。"""
@@ -204,7 +200,7 @@ def test_capacity_direction_dependent():
         c, s = math.cos(math.radians(th)), math.sin(math.radians(th))
         caps.append(capacity_closed_form(_R, _N, c, s, 1.0, FMIN, FMAX))
     assert max(caps) / min(caps) > 2.5
-    assert caps[3] == pytest.approx(0.4635, abs=1e-4)   # 270° = 纯 −pitch
+    assert caps[3] == pytest.approx(0.4635, abs=1e-4)  # 270° = 纯 −pitch
 
 
 def test_capacity_never_exceeds_bounds():
@@ -229,3 +225,15 @@ def test_zero_torque_only_preload():
     assert a == 1.0 and info["k"] == 0.0
     assert all(v == pytest.approx(info["t"] * _N[i]) for i, v in enumerate(f))
     assert info["t"] >= 1.0
+
+
+def test_request_one_percent_above_directional_capacity():
+    """超过当前方向能力 1% 时，缩放后的合力矩应恰好在边界。"""
+    for r, p in ((1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.6, 0.8)):
+        limit = capacity_closed_form(_R, _N, r, p, 0.0, FMIN, FMAX)
+        assert limit is not None and limit > 0.0
+        f, _, alpha, _ = allocation_step(
+            _R, _N, r * limit * 1.01, p * limit * 1.01, 0.0, FMIN, FMAX
+        )
+        assert alpha == pytest.approx(1.0 / 1.01)
+        assert _tau_of(f) == pytest.approx((r * limit, p * limit))

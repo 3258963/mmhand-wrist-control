@@ -8,14 +8,15 @@
 3. **零空间一致性**：τ=0 时 `f_i/f₁` 必须等于 `coupling_ratios` 给的比值 ——
    这是「复位绳每 +1 N，另外两绳跟着变多少」的同一个数。
 """
+
 import math
 
 import pytest
 
-from wrist_hybrid_control import coupling_ratios
-from wrist_hybrid_solve import describe, solve
-from wrist_model import positive_null_direction, wrist_eval
-from wrist_tension_estimate import static_c23_tensions
+from wrist.control.hybrid import coupling_ratios
+from wrist.control.hybrid_solve import describe, solve
+from wrist.feedback.estimate import static_c23_tensions
+from wrist.geometry.model import positive_null_direction, wrist_eval
 
 F_MIN, F_MAX = 0.2, 25.0
 
@@ -53,7 +54,7 @@ def test_zero_pose_interval(r_zero):
 def test_clamps_target_outside_interval(r_zero):
     """复位绳必须同时满足自身上限和其余两绳的限制。"""
     hi = solve(r_zero, 5.0, F_MIN, F_MAX).f1_hi_n
-    assert hi > 12.0          # 确认 V3 区间确实比 1.0 宽
+    assert hi > 12.0  # 确认 V3 区间确实比 1.0 宽
     s = solve(r_zero, hi + 20.0, F_MIN, F_MAX)
     assert s.feasible and s.limited
     assert s.f1_target_n == pytest.approx(s.f1_hi_n)
@@ -109,7 +110,7 @@ def test_empty_interval_is_reported(r_zero):
     s = solve(r_zero, 5.0, 10.0, 11.0)
     assert s is not None and not s.feasible
     assert s.reason
-    assert s.f1_target_n == 5.0          # 不可行时不擅自改目标
+    assert s.f1_target_n == 5.0  # 不可行时不擅自改目标
 
 
 def test_singular_subblock_returns_none():
@@ -122,8 +123,8 @@ def test_rejects_bad_input(r_zero):
     assert solve(None, 5.0, F_MIN, F_MAX) is None
     assert solve([[0.1, 0.2]], 5.0, F_MIN, F_MAX) is None
     assert solve(r_zero, math.nan, F_MIN, F_MAX) is None
-    assert solve(r_zero, 5.0, F_MAX, F_MIN) is None      # 上下限倒置
-    assert solve(r_zero, -1.0, F_MIN, F_MAX) is None     # 负张力
+    assert solve(r_zero, 5.0, F_MAX, F_MIN) is None  # 上下限倒置
+    assert solve(r_zero, -1.0, F_MIN, F_MAX) is None  # 负张力
     assert solve(r_zero, 5.0, F_MIN, F_MAX, tau_nm=(math.inf, 0.0)) is None
 
 

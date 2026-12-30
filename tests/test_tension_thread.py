@@ -8,6 +8,7 @@
   2. `stop()` 后能在超时内退出
   3. 串口异常、持续无帧及端口延迟出现时可取消或恢复
 """
+
 import os
 import threading
 
@@ -18,9 +19,11 @@ import time
 import pytest
 from PySide6.QtWidgets import QApplication
 
-import mmhand_scope as scope
-import mmhand_scope_export
-from desktop.core import session_log
+import wrist.hardware.znsv.transmitter as transmitter
+import wrist.recording.export as mmhand_scope_export
+import wrist.runtime.workers as workers
+import wrist.ui.window as scope
+from wrist.recording import session_log
 
 
 @pytest.fixture(scope="module")
@@ -36,14 +39,14 @@ class _FakeSensor:
         self.raise_at = raise_at
         self.delay = delay
         self.calls = 0
-        self.connects = 0        # connect() 调用次数（重连测试用）
+        self.connects = 0  # connect() 调用次数（重连测试用）
         self.disconnects = 0
         self.timeouts = self.protocol_errors = 0
         self.error = ""
 
-    def connect(self, port, baud):     # 自动重连会调它
+    def connect(self, port, baud):  # 自动重连会调它
         self.connects += 1
-        self.calls = 0                 # 重连后计数归零，模拟"链路恢复"
+        self.calls = 0  # 重连后计数归零，模拟"链路恢复"
 
     def disconnect(self):
         self.disconnects += 1
@@ -81,7 +84,7 @@ def _wait_until(pred, timeout=2.0):
 def test_thread_feeds_every_frame(app):
     win = _FakeWin()
     sensor = _FakeSensor(frames=50)
-    th = scope._TensionPollThread(win, sensor)
+    th = workers._TensionPollThread(win, sensor)
     th.start()
     try:
         assert _wait_until(lambda: win.fed >= 50), f"只喂了 {win.fed} 帧"
@@ -93,8 +96,8 @@ def test_thread_feeds_every_frame(app):
 
 def test_stop_exits_promptly(app):
     win = _FakeWin()
-    sensor = _FakeSensor(frames=10 ** 9, delay=0.002)  # 永远有活干
-    th = scope._TensionPollThread(win, sensor)
+    sensor = _FakeSensor(frames=10**9, delay=0.002)  # 永远有活干
+    th = workers._TensionPollThread(win, sensor)
     th.start()
     assert _wait_until(lambda: win.fed > 0)
     t0 = time.perf_counter()
@@ -106,7 +109,7 @@ def test_stop_exits_promptly(app):
 def test_poll_exception_without_port_reports_exit_reason(app):
     win = _FakeWin()
     sensor = _FakeSensor(frames=3, raise_at=4)
-    th = scope._TensionPollThread(win, sensor)
+    th = workers._TensionPollThread(win, sensor)
     th.start()
     try:
         assert th.wait(1500)
@@ -121,11 +124,10 @@ def test_poll_exception_reconnects_when_port_known(app):
     """给了端口 → 异常时先重连，成功后计数 +1、继续喂帧。"""
     win = _FakeWin()
     sensor = _FakeSensor(frames=3, raise_at=4)
-    th = scope._TensionPollThread(win, sensor, port="COMTEST", baud=600000)
+    th = workers._TensionPollThread(win, sensor, port="COMTEST", baud=600000)
     th.start()
     try:
-        assert _wait_until(lambda: th._reconnects >= 1, 3.0), \
-            "没有尝试重连（_reconnects 未增加）"
+        assert _wait_until(lambda: th._reconnects >= 1, 3.0), "没有尝试重连（_reconnects 未增加）"
         assert sensor.connects >= 1, "connect() 没有被调用"
     finally:
         th.stop()
@@ -171,14 +173,17 @@ class _RecoveringSensor(_FakeSensor):
         return (2,) * 8
 
 
-@pytest.mark.parametrize("sensor", [
-    pytest.param(lambda: _RecoveringSensor(silent=True), id="open-port-no-valid-frames"),
-    pytest.param(_RecoveringSensor, id="io-error-again-on-reopen"),
-    pytest.param(lambda: _RecoveringSensor(failures=[True] * 6), id="device-returns-late"),
-])
+@pytest.mark.parametrize(
+    "sensor",
+    [
+        pytest.param(lambda: _RecoveringSensor(silent=True), id="open-port-no-valid-frames"),
+        pytest.param(_RecoveringSensor, id="io-error-again-on-reopen"),
+        pytest.param(lambda: _RecoveringSensor(failures=[True] * 6), id="device-returns-late"),
+    ],
+)
 def test_stream_recovers_without_manual_replug(app, sensor):
     win, driver = _FakeWin(), sensor()
-    th = scope._TensionPollThread(win, driver, "COMTEST", 600000)
+    th = workers._TensionPollThread(win, driver, "COMTEST", 600000)
     th._no_frame_s = 0.04
     th._retry_initial_s = th._retry_max_s = 0.01
     th.start()
@@ -191,7 +196,7 @@ def test_stream_recovers_without_manual_replug(app, sensor):
 
 def test_stop_cancels_backoff_before_reopen(app):
     driver = _RecoveringSensor()
-    th = scope._TensionPollThread(_FakeWin(), driver, "COMTEST", 600000)
+    th = workers._TensionPollThread(_FakeWin(), driver, "COMTEST", 600000)
     th._retry_initial_s = 5
     th.start()
     try:
@@ -218,7 +223,7 @@ def test_scope_keeps_port_owner_until_blocked_read_finishes(app, monkeypatch, tm
     monkeypatch.setattr(mmhand_scope_export, "EXPORT_DIR", tmp_path)
     monkeypatch.setattr(session_log, "close_session_log", lambda: None)
     monkeypatch.setattr(scope.ScopeWindow, "_list_ports", staticmethod(lambda: ["COMTEST"]))
-    monkeypatch.setattr(scope, "ZnsvTransmitter", lambda **kw: sensor)
+    monkeypatch.setattr(transmitter, "ZnsvTransmitter", lambda **kw: sensor)
     win = scope.ScopeWindow()
     try:
         win._toggle_rt_window()

@@ -1,32 +1,23 @@
-"""闭环参数控件「多模式共用 / 单一模式可调」的两处修补（2026-11-26）。
+"""检查阻抗角度死区和各模式张力阈值的可见性、恢复与运行时读取。"""
 
-背景（实机扫出来的两个坑）：
-
-1. **阻抗的死区**原来读的是位置模式那个 `deadband` 框，而它所在的「角度参数」行
-   在阻抗模式下整行隐藏 → 阻抗死区**根本改不了**。现在阻抗行有了自己的
-   `imp_deadband`，留空 = 沿用位置模式的值（旧行为逐位不变）。
-2. **位置模式每拍都跑 `_tension_guard`**（张力过载 → 停环），阈值是 `f_min` /
-   `fmax_f`，但它们原来藏在只有力控可见的「边界」行里 → **位置模式改不了过载阈值**。
-   现在单独一行 `_cl_flim_row_w`，位置模式与四个力控都可见。
-
-另外顺带修了初始化：`_build_cl_box` 结束时按当前模式刷一次可见性，
-避免「布局里没有 cl_mode」时各行停在构造默认值（fmin 就因此不显示过）。
-"""
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import PySide6.QtCore as qtcore
 import pytest
 
-import mmhand_scope as scope
+import wrist.recording.export as exports
+import wrist.ui.window as scope
 
 
 @pytest.fixture(scope="module")
 def win():
-    real_load = scope.load_layout_json
-    scope.load_layout_json = lambda: {}
+    real_load = exports.load_layout_json
+    exports.load_layout_json = lambda: {}
     from PySide6.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
+
+    _app = QApplication.instance() or QApplication([])
     w = scope.ScopeWindow(default_port="COM_TEST")
     yield w
     try:
@@ -35,7 +26,7 @@ def win():
         w._ramp_timer.stop()
     except Exception:
         pass
-    scope.load_layout_json = real_load
+    exports.load_layout_json = real_load
     w.close()
 
 
@@ -54,6 +45,7 @@ def _eff_visible(widget):
 
 
 # ---------------- 1. 阻抗死区 ----------------
+
 
 def test_imp_deadband_empty_falls_back_to_position_deadband(win):
     _set_mode(win, "impedance")
@@ -95,6 +87,7 @@ def test_impedance_params_uses_imp_deadband(win):
 
 # ---------------- 2. fmin/fmax 在位置模式可见 ----------------
 
+
 def test_flim_row_visible_in_position(win):
     _set_mode(win, "position")
     assert _eff_visible(win.cl_edits["f_min"])
@@ -125,6 +118,7 @@ def test_bound_row_still_force_only(win):
 
 # ---------------- 3. 初始化就按当前模式刷可见性 ----------------
 
+
 def test_visibility_correct_without_saved_mode(win):
     """布局里没有 cl_mode（首次启动）时，也不能让 fmin 停在构造默认的隐藏态。"""
     # 构造时已调用 _apply_cl_mode_visibility；这里再确认一遍幂等
@@ -132,7 +126,9 @@ def test_visibility_correct_without_saved_mode(win):
     win._apply_cl_mode_visibility()
     assert _eff_visible(win.cl_edits["f_min"])
 
+
 # ---------------- 4. 扫掠：只剩正弦（2026-11-26 去掉三角波） ----------------
+
 
 def test_sweep_has_no_triangle_wave(win):
     """三角波已删除：不再有波形下拉/速度框，频率永远可用。"""
@@ -195,16 +191,15 @@ _POSE_KEYS = ("pose_roll", "pose_roll_tgt", "pose_pitch", "pose_pitch_tgt")
 
 
 def _checked(win):
-    return [k for k, c in win.channels.items()
-            if c.tree_item.checkState(0) == scope.Qt.Checked]
+    return [k for k, c in win.channels.items() if c.tree_item.checkState(0) == qtcore.Qt.Checked]
 
 
 def test_hybrid_mode_autochecks_all_pose_curves(win):
     """混控模式下四条位姿曲线必须自动勾上（实测：数据一直在写，纯粹没勾不画）。"""
     _set_mode(win, "tension")
-    for k in _POSE_KEYS:                      # 清掉位姿选择
-        win.channels[k].tree_item.setCheckState(0, scope.Qt.Unchecked)
-    win.channels["pose_roll"].tree_item.setCheckState(0, scope.Qt.Checked)
+    for k in _POSE_KEYS:  # 清掉位姿选择
+        win.channels[k].tree_item.setCheckState(0, qtcore.Qt.Unchecked)
+    win.channels["pose_roll"].tree_item.setCheckState(0, qtcore.Qt.Checked)
     _set_mode(win, "c1_position")
     ck = _checked(win)
     for k in _POSE_KEYS:
@@ -215,9 +210,9 @@ def test_hybrid_mode_autochecks_all_pose_curves(win):
 def test_hybrid_autocheck_is_additive(win):
     """只加不减：用户已选的其它通道不能被清掉。"""
     _set_mode(win, "tension")
-    win.channels["tension_f1"].tree_item.setCheckState(0, scope.Qt.Checked)
+    win.channels["tension_f1"].tree_item.setCheckState(0, qtcore.Qt.Checked)
     for k in _POSE_KEYS:
-        win.channels[k].tree_item.setCheckState(0, scope.Qt.Unchecked)
+        win.channels[k].tree_item.setCheckState(0, qtcore.Qt.Unchecked)
     _set_mode(win, "c1_position")
     assert "tension_f1" in _checked(win)
 
@@ -237,7 +232,9 @@ def test_hybrid_preset_exists_and_covers_pose(win):
         assert k in keys
     assert "tension_f1" in keys
 
+
 # ---------------- 6. 混合模式的目标曲线必须跟着正弦走（2026-11-26 实报） ----------------
+
 
 def _pose_ready(win):
     """让 `_wrist_pose_now()` 返回 (0,0)、并给一个时间基准。"""
@@ -295,7 +292,7 @@ def test_hybrid_curves_fall_back_to_ui_when_stopped(win):
     try:
         win._c1_cmd_tgt = (5.0, -10.0, 8.0)
         win._update_tables()
-        win._c1_cmd_tgt = None                  # 等价于停环后的状态
+        win._c1_cmd_tgt = None  # 等价于停环后的状态
         win._update_tables()
         # 界面目标角留空 → 用实测角 0；不应再是 5.0
         assert win.channels["pose_roll_tgt"].buf.last() == pytest.approx(0.0, abs=1e-6)

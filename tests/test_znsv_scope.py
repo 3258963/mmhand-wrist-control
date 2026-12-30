@@ -1,4 +1,5 @@
 """离屏测试张力选项、分页面刷新和主图缓存，不打开串口或保存现场布局。"""
+
 import math
 import os
 import time
@@ -9,14 +10,17 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
-import mmhand_scope as scope
+import wrist.geometry.model as geometry
+import wrist.hardware.znsv.transmitter as transmitter
+import wrist.recording.export as exports
+import wrist.ui.window as scope
 
 
 @pytest.fixture
 def window(monkeypatch):
     app = QApplication.instance() or QApplication([])
-    monkeypatch.setattr(scope, "load_layout_json", lambda: {"tension_link": {"hz": "250.0"}})
-    monkeypatch.setattr(scope, "save_layout_json", lambda *_: None)
+    monkeypatch.setattr(exports, "load_layout_json", lambda: {"tension_link": {"hz": "250.0"}})
+    monkeypatch.setattr(exports, "save_layout_json", lambda *_: None)
     monkeypatch.setattr(scope.ScopeWindow, "_list_ports", staticmethod(lambda: ["COM23"]))
     w = scope.ScopeWindow(default_port="MEM")
     w._toggle_rt_window()
@@ -35,17 +39,17 @@ def test_legacy_250_migrates_once_and_explicit_choice_survives(window, monkeypat
     w.tension_hz_combo.setCurrentText("250")
     assert w._tension_poll_hz_from_ui() == 250
     saved = dict(tension_link=dict(w._tension_link_saved), tension_link_version=2)
-    monkeypatch.setattr(scope, "load_layout_json", lambda: saved)
+    monkeypatch.setattr(exports, "load_layout_json", lambda: saved)
     w._load_layout()
     assert w._tension_link_saved["hz"] == "250"
-    monkeypatch.setattr(scope, "load_layout_json", lambda: {"tension_link": {"hz": "125"}})
+    monkeypatch.setattr(exports, "load_layout_json", lambda: {"tension_link": {"hz": "125"}})
     w._load_layout()
     assert w._tension_link_saved["hz"] == "125"
 
 
 def test_status_distinguishes_verified_and_fallback(window):
     w = window
-    s = scope.ZnsvTransmitter(hz=200)
+    s = transmitter.ZnsvTransmitter(hz=200)
     w._tension_sensor = s
     w._tension_port_name = "COM23@600000"
 
@@ -62,7 +66,7 @@ def test_status_distinguishes_verified_and_fallback(window):
         assert "3.1 ms" in w.tension_status.toolTip()
         s._port.latency_ms = None
         s._port.fallback_reason = "端口不符"
-        s.period = .004
+        s.period = 0.004
         w._tension_status_refresh()
         assert "VCP" in w.tension_status.text() and "建议200Hz" in w.tension_status.text()
         assert "端口不符" in w.tension_status.toolTip()
@@ -72,16 +76,18 @@ def test_status_distinguishes_verified_and_fallback(window):
 
 def test_page_switch_and_hide_keep_recording_but_skip_paint(window, monkeypatch):
     w, rt = window, window.rt_window
-    pose = (0., 0., scope.wrist_eval(0., 0.), 0., 0.)
+    pose = (0.0, 0.0, geometry.wrist_eval(0.0, 0.0), 0.0, 0.0)
     monkeypatch.setattr(w, "_r_at_current", lambda: pose)
     calls = []
-    for widget, method, label in ((rt._t_curve, "setData", "graph"),
-                                  (rt.estimate_panel, "refresh", "estimate"),
-                                  (rt, "_refresh_channels", "channels"),
-                                  (rt, "_refresh_lengths", "lengths")):
+    for widget, method, label in (
+        (rt._t_curve, "setData", "graph"),
+        (rt.estimate_panel, "refresh", "estimate"),
+        (rt, "_refresh_channels", "channels"),
+        (rt, "_refresh_lengths", "lengths"),
+    ):
         monkeypatch.setattr(widget, method, lambda *a, label=label, **k: calls.append(label))
     w._tension_len_folded = True
-    w._tension_last = (time.perf_counter(), (3., 1., 1.))
+    w._tension_last = (time.perf_counter(), (3.0, 1.0, 1.0))
     before = len(rt._force_rows)
     rt._refresh()
     assert calls == ["graph"] and math.isfinite(rt._force_rows[-1][-1])
@@ -104,15 +110,15 @@ def test_page_switch_and_hide_keep_recording_but_skip_paint(window, monkeypatch)
 
 def test_force_history_excludes_old_peak_and_keeps_gaps(window):
     rt = window.rt_window
-    rt._record_force(0., 1000., 900., 1000.)
-    rt._record_force(20., 2., 3., 1.)
-    rt._record_force(21., None, None, None)
-    rt._record_force(31., 2., 3., 2.)
-    rt._update_force_plots(31.)
+    rt._record_force(0.0, 1000.0, 900.0, 1000.0)
+    rt._record_force(20.0, 2.0, 3.0, 1.0)
+    rt._record_force(21.0, None, None, None)
+    rt._record_force(31.0, 2.0, 3.0, 2.0)
+    rt._update_force_plots(31.0)
     x, y = rt._t_curve.getData()
-    assert x.tolist() == [20., 21., 31.] and math.isnan(y[1])
-    assert rt._t_plot.getViewBox().viewRange()[1][1] < 3.
-    assert rt._force_rows[0][-1] == 1000.
+    assert x.tolist() == [20.0, 21.0, 31.0] and math.isnan(y[1])
+    assert rt._t_plot.getViewBox().viewRange()[1][1] < 3.0
+    assert rt._force_rows[0][-1] == 1000.0
 
 
 def test_tension_only_plot_refreshes_then_freezes_and_resumes(window, monkeypatch):
@@ -124,7 +130,7 @@ def test_tension_only_plot_refreshes_then_freezes_and_resumes(window, monkeypatc
     assert not w.connected
     w._tension_feed((-100,) * 8)
     w._plot_tick()
-    assert w._hover_series[ch.name][2].tolist() == pytest.approx([.980665])
+    assert w._hover_series[ch.name][2].tolist() == pytest.approx([0.980665])
     original = w._hover_series[ch.name]
     calls = []
     set_data = ch.curve.setData
@@ -143,7 +149,7 @@ def test_tension_only_plot_refreshes_then_freezes_and_resumes(window, monkeypatc
     assert w._hover_series[ch.name][0].tolist() == original[0].tolist()
     assert ch.buf.count == 2
     w._toggle_pause()
-    assert w._hover_series[ch.name][2].tolist() == pytest.approx([.980665, 2.941995])
+    assert w._hover_series[ch.name][2].tolist() == pytest.approx([0.980665, 2.941995])
     ch.buf.clear()
     w._update_plot()
     assert not w._hover_series[ch.name][0].size
@@ -151,15 +157,15 @@ def test_tension_only_plot_refreshes_then_freezes_and_resumes(window, monkeypatc
 
 def test_trend_reuses_image_until_data_size_or_color_changes(window):
     spark = window.rt_window.cards[0].spark
-    values = [(-1.)**i for i in range(240)]
+    values = [(-1.0) ** i for i in range(240)]
     spark.set_data(values)
     spark.grab()
     image = spark._image
     assert image is not None and not image.isNull()
-    spark.set_data([9.] + values)
+    spark.set_data([9.0] + values)
     spark.grab()
     assert spark._image is image
-    spark.set_data([1.] * 240)
+    spark.set_data([1.0] * 240)
     spark.grab()
     assert spark._image is not image
     image = spark._image
@@ -173,3 +179,22 @@ def test_trend_reuses_image_until_data_size_or_color_changes(window):
     spark.set_data([])
     spark.grab()
     assert spark._data == []
+
+
+def test_length_table_compares_v4_total_with_model_zero(window):
+    rt = window.rt_window
+    zero = geometry.wrist_eval(0.0, 0.0)
+    out = geometry.wrist_eval(0.12, -0.15)
+    rt._refresh_lengths((0, 0, out, None, None), zero)
+    for i, cells in enumerate(rt.len_cells):
+        before = 1000 * zero.s_m[geometry.ROLL][i]
+        after = 1000 * out.s_m[geometry.ROLL][i]
+        assert [c.text() for c in cells] == [
+            f"{before:.2f}",
+            f"{after:.2f}",
+            f"{after - before:+.2f}",
+        ]
+    rt._refresh_lengths(None, zero)
+    for zero_cell, value, diff in rt.len_cells:
+        assert zero_cell.text() != "--"
+        assert value.text() == diff.text() == "--"

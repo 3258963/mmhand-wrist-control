@@ -10,19 +10,33 @@
   · K=0 时退化成纯力矩（等于 τ_ff）
   · NaN 断口语义
 """
+
 import math
 
 import pytest
 
-from wrist_impedance import (IMP_NO_TARGET, IMP_OK, IMP_TAU_CLAMPED,
-                             RateFilter, WristImpedanceParams,
-                             gravity_tau_sine, wrist_impedance_torque)
+from wrist.control.impedance import (
+    IMP_NO_TARGET,
+    IMP_OK,
+    IMP_TAU_CLAMPED,
+    RateFilter,
+    WristImpedanceParams,
+    gravity_tau_sine,
+    wrist_impedance_torque,
+)
 
 
 def _p(**kw):
-    base = dict(k_roll=0.5, k_pitch=0.5, d_roll=0.0, d_pitch=0.0,
-                tau_ff=(0.0, 0.0), tau_r_max=0.0, tau_p_max=0.0,
-                deadband_deg=0.0)
+    base = dict(
+        k_roll=0.5,
+        k_pitch=0.5,
+        d_roll=0.0,
+        d_pitch=0.0,
+        tau_ff=(0.0, 0.0),
+        tau_r_max=0.0,
+        tau_p_max=0.0,
+        deadband_deg=0.0,
+    )
     base.update(kw)
     return WristImpedanceParams(**base)
 
@@ -31,6 +45,7 @@ DEG2RAD = math.pi / 180.0
 
 
 # ---------------- 弹簧项 ----------------
+
 
 def test_zero_error_gives_tau_ff_only():
     p = _p(tau_ff=(0.02, -0.03))
@@ -66,25 +81,27 @@ def test_k_zero_is_pure_torque():
 
 # ---------------- 死区 ----------------
 
+
 def test_deadband_zeroes_small_error():
     p = _p(k_pitch=0.5, deadband_deg=0.5)
     tr, tp, _fl = wrist_impedance_torque(p, 0.0, 0.3, 0.0, 0.0)
-    assert tp == 0.0                       # 0.3° < 0.5° 死区
+    assert tp == 0.0  # 0.3° < 0.5° 死区
     tr, tp, _fl = wrist_impedance_torque(p, 0.0, 2.0, 0.0, 0.0)
-    assert tp != 0.0                       # 超出死区
+    assert tp != 0.0  # 超出死区
 
 
 # ---------------- 阻尼项 ----------------
 
+
 def test_damping_follows_rate_sign():
     p = _p(k_roll=0.0, k_pitch=0.0, d_roll=0.1, d_pitch=0.1)
-    tr, tp, _fl = wrist_impedance_torque(p, 0.0, 0.0, 0.0, 0.0,
-                                        droll_dps=20.0, dpitch_dps=-20.0)
+    tr, tp, _fl = wrist_impedance_torque(p, 0.0, 0.0, 0.0, 0.0, droll_dps=20.0, dpitch_dps=-20.0)
     assert tr == pytest.approx(0.1 * 20.0 * DEG2RAD)
     assert tp == pytest.approx(0.1 * -20.0 * DEG2RAD)
 
 
 # ---------------- 钳制 ----------------
+
 
 def test_tau_max_clamps_and_flags():
     p = _p(k_pitch=1.0, tau_p_max=0.05)
@@ -94,13 +111,14 @@ def test_tau_max_clamps_and_flags():
 
 
 def test_no_clamp_when_limit_zero():
-    p = _p(k_pitch=1.0, tau_p_max=0.0)     # 0 = 不限
+    p = _p(k_pitch=1.0, tau_p_max=0.0)  # 0 = 不限
     _tr, tp, fl = wrist_impedance_torque(p, 0.0, 30.0, 0.0, 0.0)
     assert abs(tp) > 0.5
     assert fl == IMP_OK
 
 
 # ---------------- 错误路径 ----------------
+
 
 def test_nan_input_returns_break_semantics():
     p = _p()
@@ -119,6 +137,7 @@ def test_params_validation():
 
 
 # ---------------- 重力前馈：串列式正弦模型（**自动取反 + roll 耦合**） ----------------
+
 
 def test_gravity_sine_zero_at_zero():
     """q=(0,0) → 两个力矩都为 0。"""
@@ -146,7 +165,7 @@ def test_gravity_pitch_offset_by_cos_roll():
     _tr90, tp90 = gravity_tau_sine(0.3, 0.3, 90.0, 90.0)
     assert tp0 == pytest.approx(-0.3)
     assert tp60 == pytest.approx(-0.3 * math.cos(math.radians(60.0)))
-    assert tp90 == pytest.approx(0.0, abs=1e-12)     # roll=90 → pitch 轴与重力平行
+    assert tp90 == pytest.approx(0.0, abs=1e-12)  # roll=90 → pitch 轴与重力平行
 
 
 def test_gravity_roll_not_affected_by_pitch():
@@ -168,8 +187,7 @@ def test_gravity_sine_half_at_30():
     """sin30° = 0.5 → τ_ff = −A/2。"""
     tr, tp = gravity_tau_sine(0.4, 0.4, 30.0, 30.0)
     assert tr == pytest.approx(-0.2, abs=1e-12)
-    assert tp == pytest.approx(-0.4 * math.sin(math.radians(30.0))
-                               * math.cos(math.radians(30.0)))
+    assert tp == pytest.approx(-0.4 * math.sin(math.radians(30.0)) * math.cos(math.radians(30.0)))
 
 
 def test_gravity_sine_negative_amp_flips():
@@ -181,9 +199,11 @@ def test_gravity_sine_negative_amp_flips():
 def test_gravity_sine_bad_input_zero():
     tr, tp = gravity_tau_sine(float("nan"), 0.3, 90.0, 90.0)
     assert tr == pytest.approx(0.0)
-    assert tp == pytest.approx(0.0)          # cos(90°)=0
+    assert tp == pytest.approx(0.0)  # cos(90°)=0
+
 
 # ---------------- RateFilter（2026-11-25：阻抗 D 项原料） ----------------
+
 
 def test_rate_first_call_is_zero():
     """首拍没有基准 → 输出 0（不能拿历史的 0 当上一个角度）。"""
@@ -195,7 +215,7 @@ def test_rate_plain_difference_when_tau_zero():
     """tau_s=0 → 不滤波，就是纯差分。"""
     f = RateFilter(tau_s=0.0)
     f.update(0.0, 0.0, 0.0)
-    w = f.update(1.0, -2.0, 0.01)          # 1deg/10ms, -2deg/10ms
+    w = f.update(1.0, -2.0, 0.01)  # 1deg/10ms, -2deg/10ms
     assert w[0] == pytest.approx(100.0)
     assert w[1] == pytest.approx(-200.0)
 

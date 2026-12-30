@@ -4,21 +4,28 @@ import math
 
 import pytest
 
-import wrist_autotune as at
-from wrist_autotune import (SINE_AMP_N, SINE_BASE_N, STEP_HIGH_N, STEP_LOW_N,
-                            TARGET_MIN_N, command_at, stages, total_seconds)
+import wrist.tuning.tension as at
+from wrist.tuning.tension import (
+    SINE_AMP_N,
+    SINE_BASE_N,
+    STEP_HIGH_N,
+    STEP_LOW_N,
+    TARGET_MIN_N,
+    command_at,
+    stages,
+    total_seconds,
+)
 
-
-PRE = 1     # 序列第 0 档是「预紧」，各项测试的偏移量
+PRE = 1  # 序列第 0 档是「预紧」，各项测试的偏移量
 
 
 def test_stage_count_and_order():
     s = stages()
     assert s[0][0] == "预紧" and s[0][1] == at.KIND_PRE
-    assert [x[0] for x in s][PRE:PRE + 2] == ["阶跃上", "阶跃下"]
+    assert [x[0] for x in s][PRE : PRE + 2] == ["阶跃上", "阶跃下"]
     assert len(s) == 1 + 2 + len(at.SINE_FREQS_HZ)
     # 正弦频率递增
-    hz = [x[3] for x in s[PRE + 2:]]
+    hz = [x[3] for x in s[PRE + 2 :]]
     assert hz == sorted(hz)
 
 
@@ -98,7 +105,6 @@ def test_nan_time_treated_as_start():
 def test_stage_boundaries_are_contiguous():
     """每一档的末拍与下一档的首拍之间不能有"空档"。"""
     T = total_seconds()
-    prev = None
     t = 0.0
     for idx, (name, kind, dur, payload) in enumerate(stages()):
         _i, _n, _k, tgts, _l = command_at(t + 1e-9)
@@ -120,8 +126,7 @@ def test_summary_mentions_all_stages():
 
 def test_each_sine_stage_actually_covers_its_frequency():
     """抽查 0.3 Hz 档：0.3 s 处应走完约 1/10 周期。"""
-    t0 = (at.PRELOAD_S + 2 * at.STEP_HOLD_S
-          + at._sine_seconds(0.1) + at._sine_seconds(0.2))
+    t0 = at.PRELOAD_S + 2 * at.STEP_HOLD_S + at._sine_seconds(0.1) + at._sine_seconds(0.2)
     _i, name, kind, tgts, local = command_at(t0 + 0.3)
     assert kind == at.KIND_SINE and "0.3" in name
     expect = SINE_BASE_N + SINE_AMP_N * math.sin(2 * math.pi * 0.3 * local)

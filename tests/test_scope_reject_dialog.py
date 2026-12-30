@@ -10,6 +10,7 @@
 - 门禁抽取回归：紧绳/松绳/启动闭环/使能各分支 reason 与原文案一致；
 - 拒绝不留痕：被拒的启动闭环不再停斜坡/自动归零（门禁先于副作用）。
 """
+
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -19,7 +20,10 @@ import time
 
 import pytest
 
-import mmhand_scope as scope
+import wrist.recording.export as exports
+import wrist.recording.safety as safety
+import wrist.settings as settings
+import wrist.ui.window as scope
 
 ALL_MASK = (1 << 27) | (1 << 28) | (1 << 29)
 
@@ -43,9 +47,10 @@ class _FakeSerial:
 @pytest.fixture(scope="module")
 def win():
     # 布局加载读用户真实存档：测试必须以空档启动，保证状态确定。
-    real_load = scope.load_layout_json
-    scope.load_layout_json = lambda: {}
+    real_load = exports.load_layout_json
+    exports.load_layout_json = lambda: {}
     from PySide6.QtWidgets import QApplication
+
     app = QApplication.instance() or QApplication([])
     w = scope.ScopeWindow(default_port="COM_TEST")
     yield w
@@ -56,7 +61,7 @@ def win():
     w._ramp_timer.stop()
     w._cl_timer.stop()
     w.close()
-    scope.load_layout_json = real_load
+    exports.load_layout_json = real_load
     app.processEvents()
 
 
@@ -88,8 +93,9 @@ def cap_safety(monkeypatch):
     REVIEW Important#3：connected=True 的测试经 _safety→safety_log 真写
     run_data/运行日志/safety_*.log，混进假 GATE_REJECT 会毁掉事故复盘材料。"""
     calls = []
-    monkeypatch.setattr(scope, "safety_log",
-                        lambda action, **fields: calls.append((action, fields)))
+    monkeypatch.setattr(
+        safety, "safety_log", lambda action, **fields: calls.append((action, fields))
+    )
     return calls
 
 
@@ -102,7 +108,7 @@ def _arm_env(w):
     w.last_servo_abs_all = [100] * 30
     w.status_info["multiturn_unknown"] = 0
     w.status_info["state"] = 1
-    w.status_info["active_motor_mask"] = 0   # 0=未知不判（与真机未上电极性同）
+    w.status_info["active_motor_mask"] = 0  # 0=未知不判（与真机未上电极性同）
     w.estop_latched = False
 
 
@@ -120,12 +126,12 @@ def _pose_env(w):
 
 # ---------------------------------------------------------------- 基础三连
 def test_reject_three_writes(win, cap_safety):
-    win.connected = True            # _safety 只在连接时取证
+    win.connected = True  # _safety 只在连接时取证
     win._reject("测试门", "测试原因A")
     dlg = win._reject_dlg
     assert dlg is not None and not dlg.isHidden()
     assert "测试原因A" in win.ctrl_status.text()
-    assert "测试原因A" in win.ctrl_log.toPlainText()      # 持久化（旧版不进日志）
+    assert "测试原因A" in win.ctrl_log.toPlainText()  # 持久化（旧版不进日志）
     gate_calls = [f for a, f in cap_safety if a == "GATE_REJECT"]
     assert gate_calls and gate_calls[0]["gate"] == "测试门"
     assert gate_calls[0]["reason"] == "测试原因A"
@@ -148,16 +154,16 @@ def test_estop_button_routes_to_on_stop(win, monkeypatch):
     win._reject("测试门", "原因1")
     win._reject_dlg._estop_btn.click()
     assert fired == [True]
-    assert win._reject_dlg.isHidden()        # 急停后自动关窗
+    assert win._reject_dlg.isHidden()  # 急停后自动关窗
 
 
 def test_merge_no_second_dialog(win):
     """未关期间的新拒绝并入同一弹窗：不叠窗、计数、末 3 条可见。"""
     win._reject("门A", "原因A")
     dlg = win._reject_dlg
-    for r in ("原因B", "原因C", "原因D"):    # D 应挤掉 A（只留末 3 条）
+    for r in ("原因B", "原因C", "原因D"):  # D 应挤掉 A（只留末 3 条）
         win._reject("门B", r)
-    assert win._reject_dlg is dlg            # 单实例，没有第二个窗
+    assert win._reject_dlg is dlg  # 单实例，没有第二个窗
     assert dlg._count == 4
     assert "共 4 次" in dlg._title.text()
     assert "原因D" in dlg._body.text() and "原因A" not in dlg._body.text()
@@ -167,8 +173,7 @@ def test_merge_no_second_dialog(win):
 def test_recheck_fail_then_pass(win):
     """recheck 有原因=❌仍不满足；条件修复后同窗变 ✅可重试。"""
     state = {"ok": False}
-    win._reject("门A", "原因A",
-                recheck=lambda: None if state["ok"] else "还没改好")
+    win._reject("门A", "原因A", recheck=lambda: None if state["ok"] else "还没改好")
     dlg = win._reject_dlg
     dlg._recheck_tick()
     assert "仍不满足" in dlg._status.text() and "还没改好" in dlg._status.text()
@@ -186,14 +191,14 @@ def test_recheck_exception_stops_timer(win):
 
     win._reject("门A", "原因A", recheck=bad)
     dlg = win._reject_dlg
-    assert not dlg._recheck_timer.isActive()    # 首查即炸 → 停表
+    assert not dlg._recheck_timer.isActive()  # 首查即炸 → 停表
     assert "复查异常" in dlg._status.text()
-    dlg._recheck_tick()                          # 再手动触发也不再调用
+    dlg._recheck_tick()  # 再手动触发也不再调用
     assert boom["n"] == 1
 
 
 def test_recheck_none_hides_status(win):
-    win._reject("门A", "原因A")                   # 无 recheck（如轮询拒绝）
+    win._reject("门A", "原因A")  # 无 recheck（如轮询拒绝）
     assert win._reject_dlg._status.isHidden()
     assert not win._reject_dlg._recheck_timer.isActive()
 
@@ -234,6 +239,7 @@ def test_start_cl_gate_branches(win):
     assert "无新鲜张力数据" in win._start_cl_gate_reason()
     _fresh_tension(win)
     from conftest import fresh_wrist_feedback
+
     fresh_wrist_feedback(win)
     assert win._start_cl_gate_reason() is None
     # 未勾任何绳
@@ -254,28 +260,29 @@ def test_recheck_does_not_touch_status_line(win):
     _pose_env(win)
     _fresh_tension(win)
     win._cl_mode = "tight"
-    win.cl_edits["preload"].setText("150")   # 超可行上界（合并后 t* = 「预紧N」）
+    win.cl_edits["preload"].setText("150")  # 超可行上界（合并后 t* = 「预紧N」）
     win._start_closed_loop()
     assert not win.cl_enabled
     dlg = win._reject_dlg
     assert not dlg.isHidden() and "力控参数非法" in dlg._body.text()
+    assert "t=150 N" in dlg._body.text() and "可行区间" in dlg._body.text()
     before = win.ctrl_status.text()
     dlg._recheck_tick()
     dlg._recheck_tick()
-    assert win.ctrl_status.text() == before   # 状态行纹丝不动
+    assert win.ctrl_status.text() == before  # 状态行纹丝不动
     win.cl_edits["preload"].setText("5.0")
 
 
 def test_start_cl_reject_leaves_no_side_effects(win):
     """门禁先于副作用：被拒的启动不再停斜坡/自动归零（2026-11-09 抽取裁定）。"""
     win._tension_last = None
-    win._cl_mode = "tension"          # 无张力 → 必拒
+    win._cl_mode = "tension"  # 无张力 → 必拒
     win._ramp_state[27] = {"target": 999, "next_due": 0.0}
     win._ramp_timer.start(50)
     win._start_closed_loop()
     assert not win.cl_enabled
     assert not win._reject_dlg.isHidden()
-    assert win._ramp_timer.isActive()          # 斜坡没被停
+    assert win._ramp_timer.isActive()  # 斜坡没被停
     assert 27 in win._ramp_state
     win._ramp_timer.stop()
     win._ramp_state.clear()
@@ -293,7 +300,8 @@ def test_release_gate_branches(win):
     assert "还在执行" in win._release_gate_reason()
     win._release_plan = None
     # 2026-12-09：方向来自标定 k（trim_sign 已由 k 推导）；k 含 0 ⇒ 无方向基准
-    from wrist_control_law import WristCalib
+    from wrist.control.position import WristCalib
+
     saved = win.wrist_calib
     win.wrist_calib = WristCalib([0.0, -1e5, -1e5], [0.0, 0.0])
     assert "trim方向非法" in win._release_gate_reason()
@@ -308,7 +316,7 @@ def test_tighten_gate_branches(win):
     # 无新鲜张力
     reason, ctx = win._tighten_gate_check()
     assert reason == "一键紧绳：无新鲜张力数据（先连观测台张力串口）" and ctx == {}
-    _fresh_tension(win, (1.0, 1.0, 40.0))     # 超过 fmax 默认 30 → 已过载
+    _fresh_tension(win, (1.0, 1.0, 40.0))  # 超过 fmax 默认 30 → 已过载
     assert "已过载" in win._tighten_gate_check()[0]
     _fresh_tension(win)
     # 无位姿（显式清基准与滤波值：模块级窗口可能被早前测试设过）
@@ -329,7 +337,7 @@ def test_tighten_reject_dialog_and_recheck(win):
     """按钮路径：无张力被拒 → 弹窗可见；补上新鲜张力后复查变 ✅。"""
     _arm_env(win)
     win.armed = True
-    _pose_env(win)                    # 位姿先备好：张力是唯一不满足项
+    _pose_env(win)  # 位姿先备好：张力是唯一不满足项
     win._on_tighten_rope()
     dlg = win._reject_dlg
     assert not dlg.isHidden() and "无新鲜张力数据" in dlg._body.text()
@@ -337,14 +345,14 @@ def test_tighten_reject_dialog_and_recheck(win):
     _fresh_tension(win)
     dlg._recheck_tick()
     assert "已满足" in dlg._status.text()
-    assert win.cl_enabled is False            # 拒绝路径绝不启动闭环
-    assert win.rx_thread.frames == []         # 也不发任何帧
+    assert win.cl_enabled is False  # 拒绝路径绝不启动闭环
+    assert win.rx_thread.frames == []  # 也不发任何帧
 
 
 # ------------------------------------------- 一键紧绳会话：故障停环弹窗
 def test_tighten_session_fault_stop_pops(win, cap_safety):
     """恢复中/持有中被故障打断 → 弹窗（动词=已停止），取证仍是 CL_STOP。"""
-    _arm_env(win)                     # connected=True：_safety 才取证
+    _arm_env(win)  # connected=True：_safety 才取证
     win.cl_enabled = True
     win._tighten_cl_active = True
     reason = "力控：张力过载 [12.0/1.0/1.0] N > f_max=30"
@@ -386,8 +394,9 @@ def test_tighten_stop_dialog_recheck_ready(win):
     win.armed = True
     _pose_env(win)
     from conftest import fresh_wrist_feedback
+
     fresh_wrist_feedback(win)
-    win._cl_motor_on = frozenset(scope.SERVO_TARGETS)
+    win._cl_motor_on = frozenset(settings.SERVO_TARGETS)
     win._lease_blocked = False
     win._tension_last = None
     win.cl_enabled = True
@@ -395,7 +404,7 @@ def test_tighten_stop_dialog_recheck_ready(win):
     win._stop_closed_loop("力控：张力数据丢失")
     dlg = win._reject_dlg
     dlg._recheck_tick()
-    assert "仍不满足" in dlg._status.text()      # 无张力 → 紧绳门禁仍不满足
+    assert "仍不满足" in dlg._status.text()  # 无张力 → 紧绳门禁仍不满足
     _fresh_tension(win)
     dlg._recheck_tick()
-    assert "已满足" in dlg._status.text()        # 故障清除 → 可重试
+    assert "已满足" in dlg._status.text()  # 故障清除 → 可重试

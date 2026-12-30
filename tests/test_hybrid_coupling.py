@@ -6,11 +6,10 @@
 
 即「C1 每 +1 N，C2/C3 稳态要跟着变多少」**只由零空间方向决定**，与负载无关。
 """
-import math
 
 import pytest
 
-from wrist_hybrid_control import c1_share_of_preload, coupling_ratios
+from wrist.control.hybrid import c1_share_of_preload, coupling_ratios
 
 
 def test_matches_numeric_example():
@@ -56,6 +55,6 @@ def test_ratio_is_scale_invariant():
 def test_share_of_preload_normalizes():
     assert c1_share_of_preload((1.0, 0.0, 0.0)) == pytest.approx(1.0)
     assert c1_share_of_preload((0.0, 1.0, 0.0)) == pytest.approx(0.0)
-    v = (0.3, 0.4, 0.0)                       # 模长 0.5 → 份额 0.6
+    v = (0.3, 0.4, 0.0)  # 模长 0.5 → 份额 0.6
     assert c1_share_of_preload(v) == pytest.approx(0.6)
     assert c1_share_of_preload(None) == 0.0

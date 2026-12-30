@@ -9,14 +9,21 @@
 `‖f(s)‖² = ‖f_τ‖² + s²`（f_τ ⊥ n̂，顶点在 s=0），
 力封闭要求 s ≥ f_min·Σn̂ > 0 ⟹ 最省力解必在左端点 `s_lo`。
 """
+
 import math
 
 import pytest
 
-from wrist_model import positive_null_direction, wrist_eval
-from wrist_tda import (TDA_INFEASIBLE, TDA_OK, TDA_PRELOAD_INFEASIBLE,
-                       TDA_PRELOAD_RAISED, allocate_torque_priority,
-                       preload_window, tda_solve, torque_capacity)
+from wrist.control.allocation import (
+    TDA_INFEASIBLE,
+    TDA_OK,
+    TDA_PRELOAD_INFEASIBLE,
+    TDA_PRELOAD_RAISED,
+    allocate_torque_priority,
+    tda_solve,
+    torque_capacity,
+)
+from wrist.geometry.model import positive_null_direction, wrist_eval
 
 FMIN, FMAX = 0.2, 25.0
 _OUT = wrist_eval(0.0, 0.0)
@@ -25,11 +32,11 @@ _N = tuple(positive_null_direction(0.0, 0.0))
 
 
 def _tau_of(f):
-    return (sum(_R[0][i] * f[i] for i in range(3)),
-            sum(_R[1][i] * f[i] for i in range(3)))
+    return (sum(_R[0][i] * f[i] for i in range(3)), sum(_R[1][i] * f[i] for i in range(3)))
 
 
 # ---------------- 核心性质 ----------------
+
 
 def test_torque_is_exact():
     """α≡1：分配出的三缆张力必须精确产生目标力矩。
@@ -60,7 +67,7 @@ def test_t_floor_is_honoured_when_sufficient():
     f, fl, _a = allocate_torque_priority(_R, _N, 0.0, -0.1, 8.0, FMIN, FMAX)
     t_used = sum(_N[i] * f[i] for i in range(3))
     assert t_used == pytest.approx(8.0)
-    assert fl == TDA_OK            # 没被抬
+    assert fl == TDA_OK  # 没被抬
 
 
 def test_t_is_raised_to_s_lo_for_big_torque():
@@ -82,7 +89,6 @@ def test_min_norm_equals_left_endpoint():
     tau_p = -0.3
     f_cl, _fl, _a = allocate_torque_priority(_R, _N, 0.0, tau_p, 0.0, FMIN, FMAX)
     assert f_cl is not None
-    s_cl = sum(_N[i] * f_cl[i] for i in range(3))
     n0 = sum(v * v for v in f_cl)
     for ds in (0.05, 0.2, 1.0, 3.0):
         f = [f_cl[i] + ds * _N[i] for i in range(3)]
@@ -92,11 +98,12 @@ def test_min_norm_equals_left_endpoint():
 
 # ---------------- 不可行 / 错误路径 ----------------
 
+
 def test_infeasible_torque_returns_none():
     f, fl, a = allocate_torque_priority(_R, _N, 0.0, -5.0, 2.0, FMIN, FMAX)
     assert f is None
     assert fl & TDA_INFEASIBLE
-    assert math.isnan(a)           # 断口语义
+    assert math.isnan(a)  # 断口语义
 
 
 def test_preload_floor_too_big_is_distinguished():
@@ -113,6 +120,7 @@ def test_no_null_returns_none():
 
 # ---------------- 能力查询 ----------------
 
+
 def test_capacity_is_direction_asymmetric():
     """R 的力臂不对称 ⟹ 正反向能力不同。
 
@@ -124,7 +132,7 @@ def test_capacity_is_direction_asymmetric():
     cap_pos = torque_capacity(_R, _N, 2.0, FMIN, FMAX, axis=1, sign=+1.0)
     cap_neg = torque_capacity(_R, _N, 2.0, FMIN, FMAX, axis=1, sign=-1.0)
     assert cap_pos > 0.0 and cap_neg > 0.0
-    assert cap_pos > cap_neg * 1.5      # V4：正向(2.047)仍明显大于负向(0.464)
+    assert cap_pos > cap_neg * 1.5  # V4：正向(2.047)仍明显大于负向(0.464)
 
 
 def test_capacity_is_actually_achievable():
@@ -132,18 +140,18 @@ def test_capacity_is_actually_achievable():
     cap = torque_capacity(_R, _N, 2.0, FMIN, FMAX, axis=1, sign=-1.0)
     f_in, _fl, _a = allocate_torque_priority(_R, _N, 0.0, -0.98 * cap, 2.0, FMIN, FMAX)
     assert f_in is not None
-    f_out, fl_out, _a2 = allocate_torque_priority(
-        _R, _N, 0.0, -1.02 * cap, 2.0, FMIN, FMAX)
+    f_out, fl_out, _a2 = allocate_torque_priority(_R, _N, 0.0, -1.02 * cap, 2.0, FMIN, FMAX)
     assert f_out is None and fl_out & TDA_INFEASIBLE
 
 
 # ---------------- 与旧实现对比 ----------------
 
+
 def test_old_solver_derates_but_new_one_does_not():
     """同一个"预紧偏小"的工况：旧实现打折，新实现精确。"""
     tau_p = -0.3
     f_old, fl_old, a_old = tda_solve(_R, _N, 0.0, tau_p, 1.0, FMIN, FMAX)
-    assert a_old < 1.0 and fl_old != TDA_OK          # 旧：降额
+    assert a_old < 1.0 and fl_old != TDA_OK  # 旧：降额
     f_new, _fl, a_new = allocate_torque_priority(_R, _N, 0.0, tau_p, 1.0, FMIN, FMAX)
-    assert a_new == pytest.approx(1.0)               # 新：不打折
+    assert a_new == pytest.approx(1.0)  # 新：不打折
     assert _tau_of(f_new)[1] == pytest.approx(tau_p, abs=1e-12)

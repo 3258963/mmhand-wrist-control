@@ -1,14 +1,10 @@
-"""wrist_control_law 位置环测试（两种结构：前馈+PID / 纯PID）。
+"""位置环的角度校正、方向、积分与绳长前馈回归。"""
 
-golden 值由 H7 包 derived_constants.json 六段常数独立预计算
-（k=1e5 c/m、目标 (1°,0°)、kp=0：C1=+0.556 / C2=+38.969 / C3=−29.596 counts）。
-纯 P 的旧接口 wrist_control_step_model 仍是 = ki=kd=0 的变体 A，逐位不变。
-"""
 import math
 
 import pytest
 
-from wrist_control_law import (
+from wrist.control.position import (
     FLAG_FEEDBACK_CLAMPED,
     FLAG_I_CLAMPED,
     FLAG_LOW_PITCH,
@@ -22,6 +18,7 @@ from wrist_control_law import (
     wrist_control_step_model,
     wrist_control_step_pid,
 )
+from wrist.geometry.model import wrist_eval
 
 
 def make_p(kp=0.0, limit=25.0):
@@ -39,20 +36,20 @@ CALIB = WristCalib([1e5, 1e5, 1e5], [0.0, 0.0])
 
 def test_per_cable_ki_integrates_only_the_selected_axis_and_cable():
     p = make_p()
-    p.cable_pi = (((0., 0.), (0., 1.)), ((0., 0.), (0., 0.)), ((0., 1.), (0., 0.)))
+    p.cable_pi = (((0.0, 0.0), (0.0, 1.0)), ((0.0, 0.0), (0.0, 0.0)), ((0.0, 1.0), (0.0, 0.0)))
     state = WristPidState()
-    out, _ = wrist_control_step_pid(p, CALIB, state, 0., 0., 2., 2., .1,
-                                    feedforward=False, base_counts=p.origin)
+    out, _ = wrist_control_step_pid(
+        p, CALIB, state, 0.0, 0.0, 2.0, 2.0, 0.1, feedforward=False, base_counts=p.origin
+    )
     assert out[0] != p.origin[0] and out[2] != p.origin[2]
     assert out[1] == p.origin[1]
-    assert state.cable_integ_deg[0] == pytest.approx([0., .2])
-    assert state.cable_integ_deg[1] == pytest.approx([0., 0.])
-    assert state.cable_integ_deg[2] == pytest.approx([.2, 0.])
+    assert state.cable_integ_deg[0] == pytest.approx([0.0, 0.2])
+    assert state.cable_integ_deg[1] == pytest.approx([0.0, 0.0])
+    assert state.cable_integ_deg[2] == pytest.approx([0.2, 0.0])
 
 
 def test_golden_feedforward():
-    # 2026-12-08：期望值随几何切到 V3 重算（原 [-1? 39, -30] 是 1.0 六段模型）。
-    # 现在 C1/C2 收、C3 放，符号整体与 1.0 相反 —— 这是 V3 的 R 方向决定的。
+    # V4 零位附近向模型 ROLL 正方向变化 1°，检查逐缆计数差。
     out, flags = wrist_control_step_model(make_p(), CALIB, 0.0, 0.0, 1.0, 0.0)
     assert out is not None and flags == FLAG_OK
     d = [o - org for o, org in zip(out, (1000, 2000, 3000))]
@@ -74,7 +71,7 @@ def test_pitch_feedback_uses_dp_offset(monkeypatch):
     δr=0、δp=5、反馈 30° → out_fb 应在 35° 求值；旧实现误用 dr，
     会退回到 30°，使 C2/C3 的 pitch 力臂在 33.8° 附近反号。
     """
-    import wrist_control_law as law
+    import wrist.control.position as law
 
     calls = []
     real_eval = law.wrist_eval
@@ -85,8 +82,7 @@ def test_pitch_feedback_uses_dp_offset(monkeypatch):
 
     monkeypatch.setattr(law, "wrist_eval", spy)
     calib = WristCalib([1e5, 1e5, 1e5], [0.0, 5.0])
-    out, flags = wrist_control_step_model(make_p(kp=0.0), calib,
-                                          0.0, 30.0, 0.0, 25.0)
+    out, flags = wrist_control_step_model(make_p(kp=0.0), calib, 0.0, 30.0, 0.0, 25.0)
     assert out is not None and flags == FLAG_OK
     # 调用顺序：out_t=(0, 30)、out_ref=(0, 5)、out_fb=(0, 35)
     assert calls[2][1] == pytest.approx(math.radians(35.0))
@@ -106,7 +102,9 @@ def test_correction_sign_and_gain():
     # 方向：R>0 表示该轴增角时绳变短（R = −dl/dθ），走完这段要**放绳**（counts 减），
     # 所以 counts 方向与 R 符号**相反**（k>0 时）。
     assert correction != 0
-    from wrist_model import wrist_eval, ROLL as _ROLL
+    from wrist.geometry.model import ROLL as _ROLL
+    from wrist.geometry.model import wrist_eval
+
     r_c2 = wrist_eval(0.0, 0.0).r_m[_ROLL][1]
     assert (correction > 0) != (r_c2 > 0)
 
@@ -117,7 +115,7 @@ def test_low_pitch_clamp():
     out_direct, flags_d = wrist_control_step_model(p, CALIB, 0.0, 0.0, 0.0, -24.0)
     assert out_clamped == out_direct
     assert flags_c & FLAG_LOW_PITCH
-    assert flags_d & FLAG_LOW_PITCH   # 恰好 −24 已进低置信区
+    assert flags_d & FLAG_LOW_PITCH  # 恰好 −24 已进低置信区
 
 
 def test_nonfinite():
@@ -156,15 +154,14 @@ def test_feedforward_ref_matches_origin_pose():
     若从 5° 启动、命令 10°，前馈只能走 l(10)−l(5)；旧版按零位算 l(10)−l(0)，
     多算的部分由 P 校正硬拽，稳态偏 s/(1−kp)，kp=0.6 时放大 2.5 倍。
     """
-    from wrist_model import wrist_eval
+    from wrist.geometry.model import wrist_eval
 
     p = make_p(kp=0.0)
-    out, flags = wrist_control_step_model(p, CALIB, 5.0, 0.0, 10.0, 0.0,
-                                          ref_roll_deg=5.0)
+    out, flags = wrist_control_step_model(p, CALIB, 5.0, 0.0, 10.0, 0.0, ref_roll_deg=5.0)
     assert out is not None and flags == FLAG_OK
     ref = wrist_eval(math.radians(5.0), 0.0)
     tgt = wrist_eval(math.radians(10.0), 0.0)
-    expect = 1e5 * (tgt.s_m[0][1] - ref.s_m[0][1])   # ROLL 段、C2
+    expect = 1e5 * (tgt.s_m[0][1] - ref.s_m[0][1])  # ROLL 段、C2
     assert out[1] - 2000 == pytest.approx(expect, abs=1)
 
     # 缺省 ref=None 仍是"零位参考"（旧行为，供 golden 用例与离线复算）
@@ -197,7 +194,7 @@ def test_v1_untouched():
 # CALIB_PAY 与出厂 wrist_calib.json 一致（k>0 ⇒ counts↑=放绳）；CALIB_REEL 是镜像。
 CALIB_PAY = WristCalib([1e5, 1e5, 1e5], [0.0, 0.0])
 CALIB_REEL = WristCalib([-1e5, -1e5, -1e5], [0.0, 0.0])
-CALIB_NEG = CALIB_REEL          # 兼容旧测试名
+CALIB_NEG = CALIB_REEL  # 兼容旧测试名
 BASE = [1000, 2000, 3000]
 
 
@@ -205,7 +202,7 @@ def _pid_p(kp=0.6, ki=0.0, kd=0.0, limit=25.0):
     p = make_p(kp=kp, limit=limit)
     p.ki, p.kd = ki, kd
     p.i_limit_deg = limit
-    p.d_filter_alpha = 1.0          # 测试里不滤波，方便算期望值
+    p.d_filter_alpha = 1.0  # 测试里不滤波，方便算期望值
     return p
 
 
@@ -214,11 +211,10 @@ def test_ff_pid_equals_old_model_when_ki_kd_zero():
     for kp in (0.0, 0.3, 0.6):
         st = WristPidState()
         for r, t in ((0.0, 1.0), (0.5, 1.0), (-3.0, 2.0), (20.0, -20.0)):
-            a, fa = wrist_control_step_pid(_pid_p(kp), CALIB, st, r, 0.0, t, 0.0,
-                                           0.01, feedforward=True,
-                                           ref_roll_deg=0.0)
-            b, fb = wrist_control_step_model(_pid_p(kp), CALIB, r, 0.0, t, 0.0,
-                                             ref_roll_deg=0.0)
+            a, fa = wrist_control_step_pid(
+                _pid_p(kp), CALIB, st, r, 0.0, t, 0.0, 0.01, feedforward=True, ref_roll_deg=0.0
+            )
+            b, fb = wrist_control_step_model(_pid_p(kp), CALIB, r, 0.0, t, 0.0, ref_roll_deg=0.0)
             assert a == b and fa == fb, (kp, r, t, a, b)
 
 
@@ -227,23 +223,24 @@ def test_pure_pid_zero_error_holds_at_measured():
     p = _pid_p()
     st = WristPidState()
     base = [500, 600, 700]
-    out, fl = wrist_control_step_pid(p, CALIB_PAY, st, 0.0, 0.0, 0.0, 0.0,
-                                     0.01, feedforward=False, base_counts=base)
+    out, fl = wrist_control_step_pid(
+        p, CALIB_PAY, st, 0.0, 0.0, 0.0, 0.0, 0.01, feedforward=False, base_counts=base
+    )
     assert out == base and fl == FLAG_OK
 
 
 def test_pure_pid_sign_and_gain():
     """纯PID：+1° 误差 ⇒ C2 走 kp×J 的 counts，期望值由 J=−k·R 独立算出。"""
-    from wrist_model import wrist_eval
+    from wrist.geometry.model import wrist_eval
 
     r = wrist_eval(0.0, 0.0).r_m[0][1]
     for calib, sign in ((CALIB_PAY, 1.0), (CALIB_REEL, -1.0)):
         p = _pid_p(kp=0.5)
         st = WristPidState()
-        out, _ = wrist_control_step_pid(p, calib, st, 0.0, 0.0, 1.0, 0.0,
-                                        0.01, feedforward=False,
-                                        base_counts=BASE)
-        expect = 0.5 * (-sign * 1e5 * r * math.radians(1.0))   # kp·J·e
+        out, _ = wrist_control_step_pid(
+            p, calib, st, 0.0, 0.0, 1.0, 0.0, 0.01, feedforward=False, base_counts=BASE
+        )
+        expect = 0.5 * (-sign * 1e5 * r * math.radians(1.0))  # kp·J·e
         assert out[1] - BASE[1] == pytest.approx(expect, abs=1), (calib, out, expect)
         # 方向：counts 位移 = −k·R·δθ。R 的符号随几何变（1.0 的 C2 r<0，V3 的 r>0），
         # 所以不能写死"k>0 就 counts↑"，要按当拍 R 推出期望符号。
@@ -258,26 +255,66 @@ def test_per_cable_k_sign_flips_only_that_cable():
     """
     p = make_p(kp=0.0)
     mix = WristCalib([-1e5, 1e5, 1e5], [0.0, 0.0])
-    a, _ = wrist_control_step_pid(p, CALIB_PAY, WristPidState(), 0.0, 0.0,
-                                  -2.0, 3.0, 0.01, feedforward=True,
-                                  ref_roll_deg=0.0, ref_pitch_deg=0.0)
-    b, _ = wrist_control_step_pid(p, mix, WristPidState(), 0.0, 0.0,
-                                  -2.0, 3.0, 0.01, feedforward=True,
-                                  ref_roll_deg=0.0, ref_pitch_deg=0.0)
-    assert a[1] == b[1] and a[2] == b[2], (a, b)      # C2/C3 不受影响
+    a, _ = wrist_control_step_pid(
+        p,
+        CALIB_PAY,
+        WristPidState(),
+        0.0,
+        0.0,
+        -2.0,
+        3.0,
+        0.01,
+        feedforward=True,
+        ref_roll_deg=0.0,
+        ref_pitch_deg=0.0,
+    )
+    b, _ = wrist_control_step_pid(
+        p,
+        mix,
+        WristPidState(),
+        0.0,
+        0.0,
+        -2.0,
+        3.0,
+        0.01,
+        feedforward=True,
+        ref_roll_deg=0.0,
+        ref_pitch_deg=0.0,
+    )
+    assert a[1] == b[1] and a[2] == b[2], (a, b)  # C2/C3 不受影响
     assert a[0] - BASE[0] == -(b[0] - BASE[0]), (a, b)  # C1 整体反号
-    assert abs(a[0] - BASE[0]) > 10, a                # 且确实有量（不是 0 对 0）
+    assert abs(a[0] - BASE[0]) > 10, a  # 且确实有量（不是 0 对 0）
 
 
 def test_k_sign_flips_output():
     """同一目标、两种 k 符号 ⇒ 三路输出整体反号（符号只由 k 决定，代码不写死）。"""
     p = make_p(kp=0.6)
-    a, _ = wrist_control_step_pid(p, CALIB_PAY, WristPidState(), 0.0, 0.0,
-                                  2.0, 1.0, 0.01, feedforward=True,
-                                  ref_roll_deg=0.0, ref_pitch_deg=0.0)
-    b, _ = wrist_control_step_pid(p, CALIB_REEL, WristPidState(), 0.0, 0.0,
-                                  2.0, 1.0, 0.01, feedforward=True,
-                                  ref_roll_deg=0.0, ref_pitch_deg=0.0)
+    a, _ = wrist_control_step_pid(
+        p,
+        CALIB_PAY,
+        WristPidState(),
+        0.0,
+        0.0,
+        2.0,
+        1.0,
+        0.01,
+        feedforward=True,
+        ref_roll_deg=0.0,
+        ref_pitch_deg=0.0,
+    )
+    b, _ = wrist_control_step_pid(
+        p,
+        CALIB_REEL,
+        WristPidState(),
+        0.0,
+        0.0,
+        2.0,
+        1.0,
+        0.01,
+        feedforward=True,
+        ref_roll_deg=0.0,
+        ref_pitch_deg=0.0,
+    )
     for i in range(3):
         assert (a[i] - BASE[i]) == -(b[i] - BASE[i]), (i, a, b)
 
@@ -287,20 +324,38 @@ def test_pure_pid_target_step_has_no_derivative_kick():
     p = _pid_p(kp=0.3, kd=1.0)
     st = WristPidState()
     # 首拍：误差 5°，但 primed=False ⇒ D=0，只有 P
-    out1, _ = wrist_control_step_pid(p, CALIB_NEG, st, 0.0, 0.0, 5.0, 0.0,
-                                     0.01, feedforward=False, base_counts=BASE)
-    p_only, _ = wrist_control_step_pid(_pid_p(kp=0.3, kd=0.0), CALIB_NEG,
-                                       WristPidState(),
-                                       0.0, 0.0, 5.0, 0.0, 0.01,
-                                       feedforward=False, base_counts=BASE)
+    out1, _ = wrist_control_step_pid(
+        p, CALIB_NEG, st, 0.0, 0.0, 5.0, 0.0, 0.01, feedforward=False, base_counts=BASE
+    )
+    p_only, _ = wrist_control_step_pid(
+        _pid_p(kp=0.3, kd=0.0),
+        CALIB_NEG,
+        WristPidState(),
+        0.0,
+        0.0,
+        5.0,
+        0.0,
+        0.01,
+        feedforward=False,
+        base_counts=BASE,
+    )
     assert out1 == p_only
     # 第二拍反馈没动（速度 0）⇒ D 仍为 0
-    out2, _ = wrist_control_step_pid(p, CALIB_NEG, st, 0.0, 0.0, 5.0, 0.0,
-                                     0.01, feedforward=False, base_counts=BASE)
-    p_only2, _ = wrist_control_step_pid(_pid_p(kp=0.3, kd=0.0), CALIB_NEG,
-                                        WristPidState(),
-                                        0.0, 0.0, 5.0, 0.0, 0.01,
-                                        feedforward=False, base_counts=BASE)
+    out2, _ = wrist_control_step_pid(
+        p, CALIB_NEG, st, 0.0, 0.0, 5.0, 0.0, 0.01, feedforward=False, base_counts=BASE
+    )
+    p_only2, _ = wrist_control_step_pid(
+        _pid_p(kp=0.3, kd=0.0),
+        CALIB_NEG,
+        WristPidState(),
+        0.0,
+        0.0,
+        5.0,
+        0.0,
+        0.01,
+        feedforward=False,
+        base_counts=BASE,
+    )
     assert out2 == p_only2
 
 
@@ -308,14 +363,24 @@ def test_derivative_damps_motion():
     """反馈在朝目标跑（速度 +）时，D 项应让本拍修正量变小。"""
     p = _pid_p(kp=0.3, kd=0.2)
     st = WristPidState()
-    wrist_control_step_pid(p, CALIB_NEG, st, 0.0, 0.0, 5.0, 0.0, 0.01,
-                           feedforward=False, base_counts=BASE)     # 播种 prev_fb=0
-    out_mv, _ = wrist_control_step_pid(p, CALIB_NEG, st, 0.01, 0.0, 5.0, 0.0,
-                                       0.01, feedforward=False, base_counts=BASE)
-    p_only, _ = wrist_control_step_pid(_pid_p(kp=0.3, kd=0.0), CALIB_NEG,
-                                       WristPidState(),
-                                       0.01, 0.0, 5.0, 0.0, 0.01,
-                                       feedforward=False, base_counts=BASE)
+    wrist_control_step_pid(
+        p, CALIB_NEG, st, 0.0, 0.0, 5.0, 0.0, 0.01, feedforward=False, base_counts=BASE
+    )  # 播种 prev_fb=0
+    out_mv, _ = wrist_control_step_pid(
+        p, CALIB_NEG, st, 0.01, 0.0, 5.0, 0.0, 0.01, feedforward=False, base_counts=BASE
+    )
+    p_only, _ = wrist_control_step_pid(
+        _pid_p(kp=0.3, kd=0.0),
+        CALIB_NEG,
+        WristPidState(),
+        0.01,
+        0.0,
+        5.0,
+        0.0,
+        0.01,
+        feedforward=False,
+        base_counts=BASE,
+    )
     # 朝正方向跑 ⇒ 修正量绝对值应更小
     assert abs(out_mv[1] - BASE[1]) < abs(p_only[1] - BASE[1])
 
@@ -325,8 +390,9 @@ def test_integral_grows_and_is_clamped():
     st = WristPidState()
     base = [0, 0, 0]
     for _ in range(500):
-        _, fl = wrist_control_step_pid(p, CALIB_NEG, st, 0.0, 0.0, 4.0, 0.0,
-                                       0.01, feedforward=False, base_counts=base)
+        _, fl = wrist_control_step_pid(
+            p, CALIB_NEG, st, 0.0, 0.0, 4.0, 0.0, 0.01, feedforward=False, base_counts=base
+        )
     # 4° 恒定误差 ⇒ ∫e 一路涨到 i_limit/ki，然后被钳住
     assert fl & FLAG_I_CLAMPED
     assert st.integ_deg[0] == pytest.approx(p.i_limit_deg / p.ki, rel=1e-9)
@@ -339,10 +405,19 @@ def test_integral_kills_steady_state_offset():
     """
     base = [0, 0, 0]
     # 先标定"该环 1° 对应多少 counts"（用 kp=1 探一次，避免手写几何常数）
-    probe, _ = wrist_control_step_pid(_pid_p(kp=1.0), CALIB_NEG, WristPidState(),
-                                      0.0, 0.0, 1.0, 0.0, 0.01,
-                                      feedforward=False, base_counts=base)
-    cpd = probe[1] - base[1]               # counts/deg（C2，带符号）
+    probe, _ = wrist_control_step_pid(
+        _pid_p(kp=1.0),
+        CALIB_NEG,
+        WristPidState(),
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        0.01,
+        feedforward=False,
+        base_counts=base,
+    )
+    cpd = probe[1] - base[1]  # counts/deg（C2，带符号）
     assert abs(cpd) > 1.0
 
     def run(ki):
@@ -350,16 +425,16 @@ def test_integral_kills_steady_state_offset():
         st = WristPidState()
         ang = 0.0
         for _ in range(2000):
-            out, _ = wrist_control_step_pid(p, CALIB_NEG, st, ang, 0.0, 5.0, 0.0,
-                                            0.01, feedforward=False,
-                                            base_counts=base)
+            out, _ = wrist_control_step_pid(
+                p, CALIB_NEG, st, ang, 0.0, 5.0, 0.0, 0.01, feedforward=False, base_counts=base
+            )
             cmd_deg = ang + (out[1] - base[1]) / cpd
-            ang += (cmd_deg - ang) * 0.3 - 0.02      # 一阶对象 + 0.02°/拍下垂
+            ang += (cmd_deg - ang) * 0.3 - 0.02  # 一阶对象 + 0.02°/拍下垂
         return abs(5.0 - ang)
 
     e_p = run(0.0)
     e_pi = run(2.0)
-    assert e_p > 0.05, e_p            # 纯 P 有残差（下垂 0.02 撑不住）
+    assert e_p > 0.05, e_p  # 纯 P 有残差（下垂 0.02 撑不住）
     # 2026-12-08 切 V3 后：本条原断言 `e_pi < e_p*0.5`（积分把残差压到一半）不再成立。
     # 实测 V3 下 ki=2 会把角度**推过头**（终值 5.278 vs 目标 5.0），误差与纯 P 同量级
     # 但方向相反（0.273 → −0.278）。这是 kp/ki 与 V3 增益未重整定所致，不是控制律错误。
@@ -369,9 +444,9 @@ def test_integral_kills_steady_state_offset():
 
 def test_pure_pid_needs_base_counts():
     p = _pid_p()
-    out, fl = wrist_control_step_pid(p, CALIB_NEG, WristPidState(), 0.0, 0.0,
-                                     1.0, 0.0, 0.01, feedforward=False,
-                                     base_counts=None)
+    out, fl = wrist_control_step_pid(
+        p, CALIB_NEG, WristPidState(), 0.0, 0.0, 1.0, 0.0, 0.01, feedforward=False, base_counts=None
+    )
     assert out is None and fl & FLAG_NONFINITE
 
 
@@ -379,13 +454,34 @@ def test_axis_disable_removes_term():
     """分轴关掉后：该轴的 PID 与前馈都不再进输出。"""
     p = _pid_p(kp=0.6, ki=5.0, kd=0.01)
     st = WristPidState()
-    both, _ = wrist_control_step_pid(p, CALIB_NEG, st, 1.0, 1.0, 3.0, 4.0,
-                                     0.01, feedforward=True, ref_roll_deg=1.0,
-                                     ref_pitch_deg=1.0)
+    both, _ = wrist_control_step_pid(
+        p,
+        CALIB_NEG,
+        st,
+        1.0,
+        1.0,
+        3.0,
+        4.0,
+        0.01,
+        feedforward=True,
+        ref_roll_deg=1.0,
+        ref_pitch_deg=1.0,
+    )
     st2 = WristPidState()
-    roll_only, _ = wrist_control_step_pid(p, CALIB_NEG, st2, 1.0, 1.0, 3.0, 4.0,
-                                          0.01, feedforward=True, ref_roll_deg=1.0,
-                                          ref_pitch_deg=1.0, pitch_enabled=False)
+    roll_only, _ = wrist_control_step_pid(
+        p,
+        CALIB_NEG,
+        st2,
+        1.0,
+        1.0,
+        3.0,
+        4.0,
+        0.01,
+        feedforward=True,
+        ref_roll_deg=1.0,
+        ref_pitch_deg=1.0,
+        pitch_enabled=False,
+    )
     assert both != roll_only
     # ⚠ 2026-12-08 切 V3 后这条断言不再成立（**已知缺陷**，非测试问题）：
     # V3 的单段几何里"总绳长"无法按轴拆分，关掉 PITCH 时 pitch 前馈被剔除，
@@ -402,17 +498,44 @@ def test_feedforward_direction_follows_k_sign():
     出厂标定是 k=+130380（counts↑=放绳）；这里两种都断言，防止有人把符号写死。
     """
     p = make_p(kp=0.0)
-    pay, _ = wrist_control_step_pid(p, CALIB_PAY, WristPidState(), 0.0, 0.0,
-                                    5.0, 0.0, 0.01, feedforward=True,
-                                    ref_roll_deg=0.0)
-    reel, _ = wrist_control_step_pid(p, CALIB_REEL, WristPidState(), 0.0, 0.0,
-                                     5.0, 0.0, 0.01, feedforward=True,
-                                     ref_roll_deg=0.0)
+    pay, _ = wrist_control_step_pid(
+        p, CALIB_PAY, WristPidState(), 0.0, 0.0, 5.0, 0.0, 0.01, feedforward=True, ref_roll_deg=0.0
+    )
+    reel, _ = wrist_control_step_pid(
+        p, CALIB_REEL, WristPidState(), 0.0, 0.0, 5.0, 0.0, 0.01, feedforward=True, ref_roll_deg=0.0
+    )
     d_pay = [o - org for o, org in zip(pay, BASE)]
     d_reel = [o - org for o, org in zip(reel, BASE)]
     # 2026-12-08：不再写死"C2 放、C3 收"（那是 1.0 的几何，V3 下 C2 也是收）。
     # 本测试真正要守的不变量是：**k 符号只让整条输出反号，不改变幅值**。
-    assert any(abs(v) > 1 for v in d_pay), d_pay    # 前馈确实有作用
+    assert any(abs(v) > 1 for v in d_pay), d_pay  # 前馈确实有作用
     for i in range(3):
         assert d_pay[i] == -d_reel[i], (i, d_pay, d_reel)
 
+
+def test_two_axis_chord_is_total_length_change_from_measured_pose():
+    """两轴同增益且 PID 为零时，前馈应等于逐绳的总长差乘 k。"""
+    p = make_p()
+    p.k_ff = 0.35
+    base = [1240, 2270, 3610]
+    calib = WristCalib([108650, 118527, -118527], [1.0, -2.0])
+    measured = wrist_eval(math.radians(4.0), math.radians(-3.0))
+    target = wrist_eval(math.radians(-1.0), math.radians(6.0))
+    expected = [
+        round(c + p.k_ff * k * (new - old))
+        for c, k, new, old in zip(base, calib.k_counts_per_m, target.s_m[0], measured.s_m[0])
+    ]
+    out, flags = wrist_control_step_pid(
+        p,
+        calib,
+        WristPidState(),
+        3.0,
+        -1.0,
+        -2.0,
+        8.0,
+        0.01,
+        feedforward=False,
+        base_counts=base,
+        chord_from_fb=True,
+    )
+    assert flags == FLAG_OK and out == expected

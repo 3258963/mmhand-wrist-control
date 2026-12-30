@@ -5,11 +5,12 @@ import time
 import pytest
 from PySide6.QtWidgets import QApplication
 
-import mmhand_scope as scope
-import mmhand_scope_export
-from wrist_control_law import WristCalib
-from wrist_model import wrist_eval
-from wrist_tension_estimate import elastic_extension_m, static_c23_tensions
+import wrist.recording.export as exports
+import wrist.recording.export as mmhand_scope_export
+import wrist.ui.window as scope
+from wrist.control.position import WristCalib
+from wrist.feedback.estimate import elastic_extension_m, static_c23_tensions
+from wrist.geometry.model import wrist_eval
 
 
 def test_static_reflects_layout_change_and_uses_input_torque():
@@ -34,7 +35,7 @@ def test_elastic_extension_uses_signed_spool_conversion():
 
 
 def test_observation_tab_compares_only_confirmed_sensors_and_exports(monkeypatch, tmp_path):
-    monkeypatch.setattr(scope, "load_layout_json", lambda: {})
+    monkeypatch.setattr(exports, "load_layout_json", lambda: {})
     monkeypatch.setattr(mmhand_scope_export, "EXPORT_DIR", tmp_path)
     app = QApplication.instance() or QApplication([])
     window = scope.ScopeWindow(default_port="COM_TEST")
@@ -51,8 +52,12 @@ def test_observation_tab_compares_only_confirmed_sensors_and_exports(monkeypatch
     def feed(m28, m29, f2, f3):
         now = time.perf_counter()
         window._tension_last = (now, [5.0, f2, f3])
-        for key, value in (("enc_raw_16", 0), ("enc_raw_17", 0),
-                           ("m28_abs", m28), ("m29_abs", m29)):
+        for key, value in (
+            ("enc_raw_16", 0),
+            ("enc_raw_17", 0),
+            ("m28_abs", m28),
+            ("m29_abs", m29),
+        ):
             window.channels[key].buf.append(now - window.t0, value)
 
     try:

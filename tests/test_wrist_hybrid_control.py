@@ -1,16 +1,33 @@
 from dataclasses import replace
 
-from wrist_hybrid_control import C1TensionParams, C1TensionState, c1_tension_target
+from wrist.control.hybrid import C1TensionParams, C1TensionState, c1_tension_target
 
-
-PARAMS = C1TensionParams(target_n=5.0, kp=0.0, ki=0.0, kd=0.0, ff_gain=0.0,
-                         max_step=5, travel=100, i_limit=5.0, min_n=0.2, max_n=25.0)
+PARAMS = C1TensionParams(
+    target_n=5.0,
+    kp=0.0,
+    ki=0.0,
+    kd=0.0,
+    ff_gain=0.0,
+    max_step=5,
+    travel=100,
+    i_limit=5.0,
+    min_n=0.2,
+    max_n=25.0,
+)
 
 
 def step(params, state, *, force=5.0, time=1.0, counts=1000):
-    return c1_tension_target(params, state, force_n=force, force_time=time,
-                             length_m=0.05, counts=counts, origin=1000,
-                             spool_k=-108649.77, dt=0.01)
+    return c1_tension_target(
+        params,
+        state,
+        force_n=force,
+        force_time=time,
+        length_m=0.05,
+        counts=counts,
+        origin=1000,
+        spool_k=-108649.77,
+        dt=0.01,
+    )
 
 
 def test_c1_derivative_uses_new_force_feedback():

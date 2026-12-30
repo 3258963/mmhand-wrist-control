@@ -1,8 +1,8 @@
-"""读取 STS 舵机基线寄存器（测试计划阶段一，只读、零风险）。
+"""只读查询 M27–M29 的 STS 舵机基线寄存器。请先退出占用该串口的程序。
 
 用法：
     python tools/servo_register_baseline.py --port COM13
-    python tools/servo_register_baseline.py --port COM13 --motors 0,27,28,29
+    python tools/servo_register_baseline.py --port COM13 --motors 27,28,29
 
 依赖固件新增的 CMD_SERVO_REGISTER_READ (0xF1)。该命令只发 READ，
 不会改舵机任何寄存器；P4 侧仅回填 4+8 字节固定回执。
@@ -19,17 +19,16 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "desktop"))
+sys.path.insert(0, str(ROOT))
 
-from core.generated_upper_protocol import (  # noqa: E402
+from wrist.hardware.p4.generated_upper_protocol import (  # noqa: E402
     CMD_SERVO_REGISTER_READ,
-    PACKET_TYPE_PROTO_ACK,
     PACKET_TYPE_SERVO_REGISTER,
     PROTOCOL_HEADER,
     PROTOCOL_TAIL,
     SERVO_REGISTER_READ_MAX_BYTES,
 )
-from core.protocol import BAUDRATE  # noqa: E402
+from wrist.hardware.p4.protocol import BAUDRATE  # noqa: E402
 
 # (地址, 名称, 字节数, 换算说明)；地址取自 FEETECH FD 官方内存表 STSXX 段。
 # 顺序即读取顺序，相邻地址会合并成一次 READ，减少总线事务。
@@ -75,22 +74,22 @@ def build_read_frame(motor: int, addr: int, length: int) -> bytes:
     """按固件 HOST 协议编码一条只读寄存器诊断命令。"""
     payload = bytes([motor & 0xFF, addr & 0xFF, length & 0xFF])
     frame_len = 1 + len(payload) + 1
-    return bytes([PROTOCOL_HEADER, frame_len, CMD_SERVO_REGISTER_READ]) + payload + bytes([PROTOCOL_TAIL])
+    return (
+        bytes([PROTOCOL_HEADER, frame_len, CMD_SERVO_REGISTER_READ])
+        + payload
+        + bytes([PROTOCOL_TAIL])
+    )
 
 
 def iter_chunks(fields):
     """把连续地址合并成不超过 SERVO_REGISTER_READ_MAX_BYTES 的读取块。"""
     chunk = []
-    end = None
     for addr, name, size, note in fields:
         chunk_end = addr + size
         if chunk and (chunk_end - chunk[0][0]) > SERVO_REGISTER_READ_MAX_BYTES:
             yield chunk
             chunk = []
-        if not chunk:
-            end = addr
         chunk.append((addr, name, size, note))
-        end = chunk_end
     if chunk:
         yield chunk
 
@@ -101,7 +100,7 @@ def decode_chunk(chunk, raw: bytes) -> dict:
     out = {}
     for addr, name, size, _note in chunk:
         start = addr - base
-        piece = raw[start:start + size]
+        piece = raw[start : start + size]
         if len(piece) != size:
             out[name] = None
         elif size == 1:
@@ -140,7 +139,7 @@ def read_motor(ser, motor: int, timeout_s: float = 0.6) -> dict:
 
 def _extract_register_packet(buf: bytes):
     """在接收缓冲中定位一帧 SERVO_REGISTER 包并返回解析结果。"""
-    from core.protocol import parse_servo_register_packet
+    from wrist.hardware.p4.protocol import parse_servo_register_packet
 
     idx = 0
     while True:
@@ -153,7 +152,7 @@ def _extract_register_packet(buf: bytes):
             return None
         pkt_type = buf[start + 2] if start + 2 < len(buf) else None
         if pkt_type == PACKET_TYPE_SERVO_REGISTER and buf[end - 1] == PROTOCOL_TAIL:
-            payload = bytes(buf[start + 3:end - 1])
+            payload = bytes(buf[start + 3 : end - 1])
             if len(payload) >= 4:
                 payload = payload[:-4]  # 去掉 4 字节 P4 时间戳
             return parse_servo_register_packet(payload)
@@ -182,15 +181,20 @@ def format_value(field_note, value) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, help="P4 串口，例如 COM13")
-    parser.add_argument("--motors", default="", help="逗号分隔的电机号；缺省读全部在线电机")
+    parser.add_argument("--motors", default="27,28,29", help="读取 M27、M28、M29 中的指定电机")
     parser.add_argument("--out", default="", help="可选：把结果写成 Markdown 文件")
     args = parser.parse_args()
 
     import serial  # 延迟导入，便于 --help 在无串口环境使用
 
+    try:
+        motors = [int(v) for v in args.motors.split(",")]
+    except ValueError:
+        parser.error("电机号必须用逗号分隔")
+    if not set(motors) <= {27, 28, 29}:
+        parser.error("腕部诊断只支持 M27、M28、M29")
     ser = serial.Serial(args.port, BAUDRATE, timeout=0.1)
     try:
-        motors = [int(x) for x in args.motors.split(",") if x.strip()] if args.motors else list(range(30))
         lines = ["# STS 舵机参数基线", "", f"端口：{args.port}", ""]
         header = "| 电机 | " + " | ".join(name for _a, name, _s, _n in BASELINE_FIELDS) + " |"
         lines.append(header)
@@ -205,9 +209,10 @@ def main() -> int:
                 format_value(note, values.get(name)) for _a, name, _s, note in BASELINE_FIELDS
             ]
             lines.append("| " + " | ".join(row) + " |")
-            print(f"M{motor:02d}: " + ", ".join(
-                f"{name}={values.get(name)}" for _a, name, _s, _n in BASELINE_FIELDS
-            ))
+            print(
+                f"M{motor:02d}: "
+                + ", ".join(f"{name}={values.get(name)}" for _a, name, _s, _n in BASELINE_FIELDS)
+            )
 
         if args.out:
             Path(args.out).write_text("\n".join(lines) + "\n", encoding="utf-8")

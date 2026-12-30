@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import csv
 import math
 import os
 import re
@@ -38,26 +37,36 @@ def load(path):
     if len(rows) < 3:
         return None, None
     head = rows[0].split(",")
-    body = np.array([[float(v) if v not in ("", "nan") else float("nan")
-                      for v in r.split(",")[:len(head) - 2]] for r in rows[1:]])
-    data = {name: body[:, i] for i, name in enumerate(head[:len(head) - 2])}
+    body = np.array(
+        [
+            [
+                float(v) if v not in ("", "nan") else float("nan")
+                for v in r.split(",")[: len(head) - 2]
+            ]
+            for r in rows[1:]
+        ]
+    )
+    data = {name: body[:, i] for i, name in enumerate(head[: len(head) - 2])}
     # stage / kind 两列是文本
     try:
-        data["stage"] = np.array([int(r.split(",")[head.index("stage")])
-                                  for r in rows[1:]])
-        data["kind"] = np.array([r.split(",")[head.index("kind")]
-                                 for r in rows[1:]])
+        data["stage"] = np.array([int(r.split(",")[head.index("stage")]) for r in rows[1:]])
+        data["kind"] = np.array([r.split(",")[head.index("kind")] for r in rows[1:]])
     except (ValueError, IndexError):
         data["stage"] = np.full(len(body), -1)
         data["kind"] = np.array([""] * len(body))
     meta = {"header": hdr}
     text = " ".join(hdr)
-    for key, pat in (("amp", r"幅度A=([\d.]+)"), ("hz", r"频率f=([\d.]+)"),
-                     ("kp", r"kp_f=([-\d.,]+)"), ("ki", r"ki_f=([-\d.,]+)"),
-                     ("kd", r"kd_f=([-\d.,]+)"),
-                     ("itl", r"i_term_lim=([-\d.,]+)"),
-                     ("mst", r"max_step_f=([-\d.,]+)"),
-                     ("fmin", r"f_min=([-\d.]+)"), ("fmax", r"fmax_f=([-\d.]+)")):
+    for key, pat in (
+        ("amp", r"幅度A=([\d.]+)"),
+        ("hz", r"频率f=([\d.]+)"),
+        ("kp", r"kp_f=([-\d.,]+)"),
+        ("ki", r"ki_f=([-\d.,]+)"),
+        ("kd", r"kd_f=([-\d.,]+)"),
+        ("itl", r"i_term_lim=([-\d.,]+)"),
+        ("mst", r"max_step_f=([-\d.,]+)"),
+        ("fmin", r"f_min=([-\d.]+)"),
+        ("fmax", r"fmax_f=([-\d.]+)"),
+    ):
         m = re.search(pat, text)
         meta[key] = m.group(1) if m else "?"
     return meta, data
@@ -82,35 +91,36 @@ def step_metrics(t, y, t0, y_lo, y_hi):
     # 上升时间：10% → 90%
     lo_th = y_lo + 0.1 * span
     hi_th = y_lo + 0.9 * span
+
     def cross(th):
         idx = np.where((d * (yy - th)) >= 0)[0]
         return float(tt[idx[0]]) if len(idx) else float("nan")
+
     t10, t90 = cross(lo_th), cross(hi_th)
     peak = float(np.max(d * yy)) * d
     overshoot = (peak - y_hi) / span * 100.0 if span else float("nan")
     ss_err = (final - y_hi) / span * 100.0 if span else float("nan")
-    return dict(t90=t90, t10=t10, rise=(t90 - t10), overshoot=overshoot,
-                ss_err=ss_err, final=final)
+    return dict(t90=t90, t10=t10, rise=(t90 - t10), overshoot=overshoot, ss_err=ss_err, final=final)
 
 
 def analyze(meta, data):
     t = data["t_s"]
     out = []
     stages = sorted(set(int(s) for s in data["stage"] if s >= 0))
-    if not stages:                       # 旧文件（无 stage 列）：整段当正弦
+    if not stages:  # 旧文件（无 stage 列）：整段当正弦
         stages = [-1]
     for st in stages:
         m = data["stage"] == st
         if m.sum() < 30:
             continue
         kind = data["kind"][m][0] if "kind" in data else "sine"
-        if kind == "preload":        # 预紧档只用来收绳，不做指标
+        if kind == "preload":  # 预紧档只用来收绳，不做指标
             continue
         tt = t[m] - t[m][0]
         row = {"stage": st, "kind": kind, "n": int(m.sum()), "cables": []}
         for i in range(3):
-            tg = data[f"f{i+1}_tgt"][m]
-            me = data[f"f{i+1}"][m]
+            tg = data[f"f{i + 1}_tgt"][m]
+            me = data[f"f{i + 1}"][m]
             rec = {"cable": i + 1}
             if kind == "step":
                 # 阶跃档的目标在本档内是**常数**，所以起止必须取
@@ -122,15 +132,18 @@ def analyze(meta, data):
             else:
                 hz = float(meta.get("hz") or 0.5)
                 if st >= 0:
-                    hm = re.search(r"正弦([\d.]+)Hz", "?")
                     hz = _stage_hz(st, meta)
                 c_t, a_t, p_t = fit_sine(tt, tg, hz)
                 c_m, a_m, p_m = fit_sine(tt, me, hz)
                 lag = (p_t - p_m + 180) % 360 - 180
-                rec.update(hz=hz, ratio=a_m / a_t if a_t > 1e-9 else float("nan"),
-                           lag_deg=lag, lag_ms=lag / 360.0 / hz * 1000.0,
-                           rms=float(np.sqrt(np.mean((tg - me) ** 2))),
-                           dc=float(c_m - c_t))
+                rec.update(
+                    hz=hz,
+                    ratio=a_m / a_t if a_t > 1e-9 else float("nan"),
+                    lag_deg=lag,
+                    lag_ms=lag / 360.0 / hz * 1000.0,
+                    rms=float(np.sqrt(np.mean((tg - me) ** 2))),
+                    dc=float(c_m - c_t),
+                )
             row["cables"].append(rec)
         out.append(row)
     return out
@@ -140,7 +153,8 @@ def _stage_hz(stage_index, meta):
     """从 `wrist_autotune` 的序列反查该档频率（stage 0/1 是阶跃）。"""
     try:
         sys.path.insert(0, REPO)
-        import wrist_autotune as at
+        import wrist.tuning.tension as at
+
         st = at.stages()
         if 0 <= stage_index < len(st):
             name, kind, _dur, payload = st[stage_index]
@@ -180,8 +194,11 @@ def advice(rec, kind):
 def main(argv):
     paths = argv[1:]
     if not paths:
-        cand = [os.path.join(SINE_DIR, f) for f in os.listdir(SINE_DIR)
-                if f.endswith(".csv")] if os.path.isdir(SINE_DIR) else []
+        cand = (
+            [os.path.join(SINE_DIR, f) for f in os.listdir(SINE_DIR) if f.endswith(".csv")]
+            if os.path.isdir(SINE_DIR)
+            else []
+        )
         if not cand:
             print("没有找到 run_data/sine/*.csv")
             return 1
@@ -193,25 +210,31 @@ def main(argv):
             continue
         print("=" * 78)
         print(os.path.basename(path))
-        print(f"  参数: kp={meta['kp']} ki={meta['ki']} kd={meta['kd']} "
-              f"itl={meta['itl']} max_step={meta['mst']} "
-              f"A={meta['amp']} f={meta['hz']}")
+        print(
+            f"  参数: kp={meta['kp']} ki={meta['ki']} kd={meta['kd']} "
+            f"itl={meta['itl']} max_step={meta['mst']} "
+            f"A={meta['amp']} f={meta['hz']}"
+        )
         for row in analyze(meta, data):
             tag = "阶跃" if row["kind"] == "step" else "正弦"
             print(f"\n  档 {row['stage']} [{tag}]  {row['n']} 点")
             for rec in row["cables"]:
                 c = rec["cable"]
                 if row["kind"] == "step":
-                    print(f"    C{c}: t90={rec.get('t90', float('nan')):.2f}s "
-                          f"超调={rec.get('overshoot', float('nan')):+.0f}% "
-                          f"稳态差={rec.get('ss_err', float('nan')):+.0f}%  "
-                          f"→ {advice(rec, 'step')}")
+                    print(
+                        f"    C{c}: t90={rec.get('t90', float('nan')):.2f}s "
+                        f"超调={rec.get('overshoot', float('nan')):+.0f}% "
+                        f"稳态差={rec.get('ss_err', float('nan')):+.0f}%  "
+                        f"→ {advice(rec, 'step')}"
+                    )
                 else:
-                    print(f"    C{c}: 幅值比={rec.get('ratio', float('nan')):.2f} "
-                          f"滞后={rec.get('lag_deg', float('nan')):+.0f}° "
-                          f"({rec.get('lag_ms', float('nan')):+.0f} ms) "
-                          f"RMS={rec.get('rms', float('nan')):.2f}N  "
-                          f"→ {advice(rec, 'sine')}")
+                    print(
+                        f"    C{c}: 幅值比={rec.get('ratio', float('nan')):.2f} "
+                        f"滞后={rec.get('lag_deg', float('nan')):+.0f}° "
+                        f"({rec.get('lag_ms', float('nan')):+.0f} ms) "
+                        f"RMS={rec.get('rms', float('nan')):.2f}N  "
+                        f"→ {advice(rec, 'sine')}"
+                    )
     return 0
 
 

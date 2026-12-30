@@ -9,11 +9,10 @@ import re
 import tempfile
 from pathlib import Path
 
-
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SCHEMA = PROJECT_ROOT / "desktop/resources/config/upper_protocol_schema.json"
-DEFAULT_CPP = PROJECT_ROOT / "ESP32-P4/ServoBoardMain/src/generated/UpperProtocol.generated.h"
-DEFAULT_PYTHON = PROJECT_ROOT / "desktop/core/generated_upper_protocol.py"
+DEFAULT_SCHEMA = PROJECT_ROOT / "config/upper_protocol_schema.json"
+DEFAULT_CPP = PROJECT_ROOT / "config/UpperProtocol.generated.h"
+DEFAULT_PYTHON = PROJECT_ROOT / "wrist/hardware/p4/generated_upper_protocol.py"
 
 # 协议说明最终会生成到 C++ 与 Python 源码中，因此要求至少包含一个中文字符；
 # 这样新增编号时不能只复制英文常量名来敷衍用途说明。
@@ -42,10 +41,14 @@ def _load_schema(path: Path) -> dict:
             if not _CHINESE_DESCRIPTION_RE.search(description):
                 raise ValueError(f"{label} {item['name']} description must contain Chinese")
             if "\n" in description or "\r" in description or "*/" in description:
-                raise ValueError(f"{label} {item['name']} description must be one safe comment line")
+                raise ValueError(
+                    f"{label} {item['name']} description must be one safe comment line"
+                )
     for group in ("proto_ack_status", "manual_save_status", "state_sync_masks", "uplink_masks"):
         descriptions = data.get(f"{group}_descriptions", {})
-        missing = [name for name in data.get(group, {}) if not str(descriptions.get(name, "")).strip()]
+        missing = [
+            name for name in data.get(group, {}) if not str(descriptions.get(name, "")).strip()
+        ]
         if missing:
             raise ValueError(f"{group} missing descriptions: {', '.join(missing)}")
         non_chinese = [
@@ -54,9 +57,7 @@ def _load_schema(path: Path) -> dict:
             if not _CHINESE_DESCRIPTION_RE.search(str(descriptions.get(name, "")))
         ]
         if non_chinese:
-            raise ValueError(
-                f"{group} descriptions must contain Chinese: {', '.join(non_chinese)}"
-            )
+            raise ValueError(f"{group} descriptions must contain Chinese: {', '.join(non_chinese)}")
     dimensions = data.get("dimensions", {})
     if int(dimensions.get("encoder_count", 0)) != 21 or int(dimensions.get("motor_count", 0)) != 30:
         raise ValueError("current protocol requires exactly 21 joints and 30 motors")
@@ -78,15 +79,15 @@ def _render_cpp(schema: dict) -> str:
         "",
         "#include <stddef.h>",
         "#include <stdint.h>",
-        "#include \"../config/DimensionsConfig.h\"",
+        '#include "../config/DimensionsConfig.h"',
         "",
         f"inline constexpr uint8_t PROTOCOL_HEADER = 0x{int(frame['header']):02X};",
         f"inline constexpr uint8_t PROTOCOL_TAIL = 0x{int(frame['tail']):02X};",
         f"inline constexpr int16_t PROTOCOL_DISCONNECT_SENTINEL = {int(frame['disconnect_sentinel'])};",
         f"inline constexpr size_t kP4TimestampBytes = {int(frame['p4_timestamp_bytes'])};",
         "",
-        f"static_assert(ENCODER_TOTAL_NUM == {int(dimensions['encoder_count'])}, \"Protocol joint count drift\");",
-        f"static_assert(SERVO_TOTAL_NUM == {int(dimensions['motor_count'])}, \"Protocol motor count drift\");",
+        f'static_assert(ENCODER_TOTAL_NUM == {int(dimensions["encoder_count"])}, "Protocol joint count drift");',
+        f'static_assert(SERVO_TOTAL_NUM == {int(dimensions["motor_count"])}, "Protocol motor count drift");',
         "",
         "// P4 -> Desktop 包类型。",
     ]
@@ -94,8 +95,7 @@ def _render_cpp(schema: dict) -> str:
         name = item.get("cpp_name", item["name"])
         description = str(item.get("description", "未填写用途"))
         lines.append(
-            f"inline constexpr uint8_t {name} = 0x{int(item['value']):02X}; "
-            f"///< {description}"
+            f"inline constexpr uint8_t {name} = 0x{int(item['value']):02X}; ///< {description}"
         )
     lines.extend(["", "// Desktop -> P4 命令及 ACK 状态。"])
     for item in schema["commands"]:
@@ -108,10 +108,7 @@ def _render_cpp(schema: dict) -> str:
         descriptions = schema.get(f"{group}_descriptions", {})
         for name, value in schema[group].items():
             description = str(descriptions.get(name, "未填写用途"))
-            lines.append(
-                f"inline constexpr uint8_t {name} = {int(value)}; "
-                f"///< {description}"
-            )
+            lines.append(f"inline constexpr uint8_t {name} = {int(value)}; ///< {description}")
 
     # 命名长度常量供业务解析器和生成长度查询函数共享，避免头文件内出现第二份魔数。
     lengths = {item["name"]: int(item["payload_bytes"]) for item in schema["commands"]}
@@ -169,13 +166,13 @@ def _render_python(schema: dict) -> str:
     dimensions = schema["dimensions"]
     lines = [
         '"""由 upper_protocol_schema.json 自动生成的 Desktop 协议常量。',
-        '',
-        '职责：提供上下位机共享的包类型、命令编号和固定长度。',
-        '线程：纯常量模块，不创建线程，可由任意线程只读导入。',
-        '输入：tools/generate_upper_protocol.py 读取的唯一协议 schema。',
-        '输出：供 protocol.py 和协议测试读取的不可变常量。',
-        '状态所有权：不拥有运行状态；文件内容由生成器独占维护。',
-        '禁止依赖：禁止手工编辑，禁止导入 UI、通信对象或业务状态。',
+        "",
+        "职责：提供上下位机共享的包类型、命令编号和固定长度。",
+        "线程：纯常量模块，不创建线程，可由任意线程只读导入。",
+        "输入：tools/generate_upper_protocol.py 读取的唯一协议 schema。",
+        "输出：供 protocol.py 和协议测试读取的不可变常量。",
+        "状态所有权：不拥有运行状态；文件内容由生成器独占维护。",
+        "禁止依赖：禁止手工编辑，禁止导入 UI、通信对象或业务状态。",
         '"""',
         "",
         f"PROTOCOL_HEADER = 0x{int(frame['header']):02X}",
@@ -204,10 +201,7 @@ def _render_python(schema: dict) -> str:
         lines.append("")
         descriptions = schema.get(f"{group}_descriptions", {})
         for name, value in schema[group].items():
-            lines.append(
-                f"{name} = {int(value)}  "
-                f"# {descriptions.get(name, '未填写用途')}"
-            )
+            lines.append(f"{name} = {int(value)}  # {descriptions.get(name, '未填写用途')}")
     lines.extend(
         [
             "",
@@ -218,7 +212,9 @@ def _render_python(schema: dict) -> str:
     for item in schema["packets"]:
         if item.get("timestamp"):
             lines.append(f"    {item['name']},")
-    lines.extend(["})", "", "# 固定下行 payload 长度，不包含命令字。", "COMMAND_PAYLOAD_LENGTHS = {"])
+    lines.extend(
+        ["})", "", "# 固定下行 payload 长度，不包含命令字。", "COMMAND_PAYLOAD_LENGTHS = {"]
+    )
     for item in schema["commands"]:
         lines.append(f"    {item['name']}: {int(item['payload_bytes'])},")
     lines.extend(["}", ""])
@@ -254,7 +250,11 @@ def main() -> int:
     parser.add_argument("--check", action="store_true", help="只检查生成物是否陈旧")
     args = parser.parse_args()
     outputs = build_outputs(args.schema.resolve())
-    stale = [path for path, content in outputs.items() if not path.exists() or path.read_text(encoding="utf-8") != content]
+    stale = [
+        path
+        for path, content in outputs.items()
+        if not path.exists() or path.read_text(encoding="utf-8") != content
+    ]
     if args.check:
         if stale:
             for path in stale:

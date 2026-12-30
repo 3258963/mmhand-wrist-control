@@ -10,20 +10,26 @@
   4. 两轴全关时状态行明说；
   5. 没标定拒启。
 """
+
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import math
-
-from wrist_force_law import STALE_MS
 import time
 
 import pytest
 
-import mmhand_scope as scope
-from wrist_control_law import WristCalib
-from wrist_model import PITCH, ROLL, wrist_eval
+import wrist.control.coordinates as coordinates
+import wrist.control.position as position
+import wrist.hardware.p4.protocol as protocol
+import wrist.recording.export as exports
+import wrist.runtime.workers as workers
+import wrist.settings as settings
+import wrist.ui.window as scope
+from wrist.control.force import STALE_MS
+from wrist.control.position import WristCalib
+from wrist.geometry.model import PITCH, ROLL, wrist_eval
 
 
 class _FakeSerial:
@@ -42,9 +48,10 @@ class _FakeSerial:
 
 @pytest.fixture(scope="module")
 def win():
-    real_load = scope.load_layout_json
-    scope.load_layout_json = lambda: {}      # 干净布局，不读用户存档
+    real_load = exports.load_layout_json
+    exports.load_layout_json = lambda: {}  # 干净布局，不读用户存档
     from PySide6.QtWidgets import QApplication
+
     app = QApplication.instance() or QApplication([])
     w = scope.ScopeWindow(default_port="COM_TEST")
     yield w
@@ -53,7 +60,7 @@ def win():
     w._ramp_timer.stop()
     w._cl_timer.stop()
     w.close()
-    scope.load_layout_json = real_load
+    exports.load_layout_json = real_load
     app.processEvents()
 
 
@@ -72,12 +79,14 @@ def _prep(w, measured=(1100, 2100, 3100), roll_tgt="0.0", max_step="500"):
     w._pos_pid_state.reset()
     w._cl_param_cache = None
     w._cl_param_ts = 0.0
-    w._cl_tick_count = 0   # 与 __init__ 一致；真实路径靠 __init__/start 初始化（回归见 test_tick_without_preset）
+    w._cl_tick_count = (
+        0  # 与 __init__ 一致；真实路径靠 __init__/start 初始化（回归见 test_tick_without_preset）
+    )
     w._cl_tick_ts = None
-    w._cl_motor_on = frozenset(scope.SERVO_TARGETS)
-    w.cl_edits["k_ff"].setText("0.3")   # 前馈系数固定，用例里按 0.3 算期望
-    w.cl_ff_check.setChecked(True)      # 前馈总开关默认开
-    w._cl_snap = None                   # 强制 _cl_flag 读控件而不是旧快照
+    w._cl_motor_on = frozenset(settings.SERVO_TARGETS)
+    w.cl_edits["k_ff"].setText("0.3")  # 前馈系数固定，用例里按 0.3 算期望
+    w.cl_ff_check.setChecked(True)  # 前馈总开关默认开
+    w._cl_snap = None  # 强制 _cl_flag 读控件而不是旧快照
     w._motor_origin = {27: 1000, 28: 2000, 29: 3000}
     # 反馈：J16/J17 都在基准 0°（误差只由目标框决定）
     w._enc_filt_raw[16] = 8000.0
@@ -86,9 +95,10 @@ def _prep(w, measured=(1100, 2100, 3100), roll_tgt="0.0", max_step="500"):
     w.angle_baseline[17] = scope.ScopeWindow._axis_deg(17, 9000.0)
     # 电机实测（比使能原点各多 100 counts ⇒ 模拟启动后被挪动），
     from conftest import fresh_wrist_feedback
+
     fresh_wrist_feedback(w)
     # 上一帧指令仍停在 origin
-    for m, v in zip(scope.SERVO_TARGETS, measured):
+    for m, v in zip(settings.SERVO_TARGETS, measured):
         w.channels[f"m{m}_abs"].buf.append(0.0, float(v))
         w.targets[m] = w._motor_origin[m]
     w.cl_edits["roll_tgt"].setText(roll_tgt)
@@ -99,10 +109,10 @@ def _prep(w, measured=(1100, 2100, 3100), roll_tgt="0.0", max_step="500"):
     w.cl_edits["kd"].setText("0")
     w.cl_edits["deadband"].setText("0.3")
     w.cl_edits["limit"].setText("25")
-    w._tension_last = None                   # 守卫不参与
+    w._tension_last = None  # 守卫不参与
     sent = {}
     w._send_motor_batch = lambda outs: (sent.update(outs), True)[1]
-    w._clamp_per_tick = lambda raw: dict(raw)   # 这里不测限幅，直接看律的输出
+    w._clamp_per_tick = lambda raw: dict(raw)  # 这里不测限幅，直接看律的输出
     return sent
 
 
@@ -123,12 +133,13 @@ def test_moves_toward_target(win):
     """
     sent = _prep(win, roll_tgt="2.0")
     win._cl_tick()
-    from wrist_model import wrist_eval
+    from wrist.geometry.model import wrist_eval
+
     R_roll = wrist_eval(0.0, 0.0).r_m[0]
     k = 130380.0
     # UI +2° → 模型 −2°（MODEL_AXIS_SIGN[ROLL] = −1）；反馈在 0°，故 δθ = kp·(−2°)
-    dtheta = 0.6 * scope.MODEL_AXIS_SIGN[0] * 2.0
-    for i, (motor, base) in enumerate(zip(scope.SERVO_TARGETS, (1100, 2100, 3100))):
+    dtheta = 0.6 * position.MODEL_AXIS_SIGN[0] * 2.0
+    for i, (motor, base) in enumerate(zip(settings.SERVO_TARGETS, (1100, 2100, 3100))):
         J = -k * R_roll[i] * math.pi / 180.0
         want_up = (J * dtheta) > 0
         assert (sent[motor] > base) == want_up, (motor, sent[motor], base, J * dtheta)
@@ -149,7 +160,7 @@ def test_feedforward_scaled_matches_model(win):
     k_ff = 0.3
     m_t = wrist_eval(math.radians(-2.0), 0.0)
     m_f = wrist_eval(0.0, 0.0)
-    e_deg = -2.0                      # UI +2° ⇒ 模型 −2°
+    e_deg = -2.0  # UI +2° ⇒ 模型 −2°
     exp = []
     for i, base in enumerate((1100, 2100, 3100)):
         dl = m_t.s_m[ROLL][i] - m_f.s_m[ROLL][i]
@@ -174,8 +185,7 @@ def test_pitch_control_direction_follows_target(win):
     exp = []
     for i, base in enumerate((1100, 2100, 3100)):
         # V4 把总长记在 s_m[ROLL] 行、s_m[PITCH] 恒 0；两轴求和才是绳长。
-        dl = ((m_t.s_m[ROLL][i] + m_t.s_m[PITCH][i])
-              - (m_f.s_m[ROLL][i] + m_f.s_m[PITCH][i]))
+        dl = (m_t.s_m[ROLL][i] + m_t.s_m[PITCH][i]) - (m_f.s_m[ROLL][i] + m_f.s_m[PITCH][i])
         J = -k * m_f.r_m[PITCH][i] * math.pi / 180.0
         exp.append(base + k_ff * k * dl + J * (kp * e_deg))
     assert [sent[27], sent[28], sent[29]] == pytest.approx(exp, abs=1.0), sent
@@ -188,8 +198,8 @@ def test_tick_without_preset_tick_count(win):
     控制线程当场退出（界面还显示运行中，只动一下）。
     """
     _prep(win, roll_tgt="2.0")
-    del win._cl_tick_count          # 模拟真实启动：__init__ 给过，但这里强行抹掉
-    win._cl_tick()                  # 必须不抛（用 getattr 兜底）
+    del win._cl_tick_count  # 模拟真实启动：__init__ 给过，但这里强行抹掉
+    win._cl_tick()  # 必须不抛（用 getattr 兜底）
     assert win._cl_tick_count >= 0
 
 
@@ -238,7 +248,7 @@ def test_target_does_not_accumulate_when_measured_is_stuck(win):
     for _ in range(5):
         win._cl_tick()
     assert dict(sent) == first, (first, sent)
-    for m, base in zip(scope.SERVO_TARGETS, (1100, 2100, 3100)):
+    for m, base in zip(settings.SERVO_TARGETS, (1100, 2100, 3100)):
         assert abs(sent[m] - base) <= 20, sent
 
 
@@ -274,11 +284,12 @@ def test_default_calibration_when_file_missing(win, monkeypatch):
     2026-12-08 起符号源统一为 `K_DEFAULT_SIGN`（不再从「trim方向」反推，
     那是循环依赖：trim_sign 由 k 推导，k 又由 trim_sign 推导）。
     """
-    monkeypatch.setattr(scope, "load_named_json", lambda name: None)
+    monkeypatch.setattr(exports, "load_named_json", lambda name: None)
     win._load_wrist_calib(quiet=True)
     assert win.wrist_calib is not None
-    for got, sign, nom in zip(win.wrist_calib.k_counts_per_m,
-                              scope.K_DEFAULT_SIGN, scope.K_NOMINAL_ABS):
+    for got, sign, nom in zip(
+        win.wrist_calib.k_counts_per_m, settings.K_DEFAULT_SIGN, position.K_NOMINAL_ABS
+    ):
         assert got == pytest.approx(sign * nom)
     assert win.wrist_calib.zero_offset_deg == [0.0, 0.0]
 
@@ -303,11 +314,23 @@ def c1_position(win):
     win._c1_position_state.reset()
     win._c1_angle_state.reset()
     win._c1_diag_rows.clear()
-    fields = {"roll_tgt": "0", "pitch_tgt": "0", "pos_kp": "0.2",
-              "pos_ki": "0", "pos_kd": "0", "pos_ff": "0", "pos_step": "5",
-              "pos_ff_pitch": "0",
-              "c1_pos_target": "5", "c1_pos_kp": "15", "c1_pos_ki": "0", "c1_pos_kd": "0",
-              "c1_pos_ff": "0", "c1_pos_step": "50", "c1_pos_max_n": "25"}
+    fields = {
+        "roll_tgt": "0",
+        "pitch_tgt": "0",
+        "pos_kp": "0.2",
+        "pos_ki": "0",
+        "pos_kd": "0",
+        "pos_ff": "0",
+        "pos_step": "5",
+        "pos_ff_pitch": "0",
+        "c1_pos_target": "5",
+        "c1_pos_kp": "15",
+        "c1_pos_ki": "0",
+        "c1_pos_kd": "0",
+        "c1_pos_ff": "0",
+        "c1_pos_step": "50",
+        "c1_pos_max_n": "25",
+    }
     for key, value in fields.items():
         win._c1_position_edits[key].setText(value)
     now = time.perf_counter()
@@ -336,7 +359,7 @@ def test_c1_position_displays_all_three_tensions(c1_position):
     w._tension_feed((-1000, -2000, -3000, 0, 0, 0, 0, 0))
     f1, f2, f3 = w._tension_last[1]
     assert all(math.isfinite(v) for v in (f1, f2, f3))
-    assert f1 > 0.0 and f2 > 0.0 and f3 > 0.0      # 受拉为正
+    assert f1 > 0.0 and f2 > 0.0 and f3 > 0.0  # 受拉为正
     # 三缆都进了通道缓冲（观测台走势图/曲线数据源）
     for i, expect in enumerate((f1, f2, f3), start=1):
         assert w.channels[f"tension_f{i}"].buf.last() == pytest.approx(expect)
@@ -361,36 +384,41 @@ def test_c1_position_angle_targets_control_only_c2_c3(c1_position, axis):
     """
     w, sent = c1_position
     w._c1_position_edits[f"{axis}_tgt"].setText("2.0")
-    w._c1_position_edits["pos_step"].setText("100")   # 放大步长，避免被 5c 闸门吃掉
+    w._c1_position_edits["pos_step"].setText("100")  # 放大步长，避免被 5c 闸门吃掉
     w._cl_tick()
     assert sent[27] == 1100, "C1 不该被角度环驱动"
 
     import math as _m
-    from wrist_model import wrist_eval as _wrist_eval
+
+    from wrist.geometry.model import wrist_eval as _wrist_eval
+
     k = w.wrist_calib.k_counts_per_m
     axis_idx = 0 if axis == "roll" else 1
     R_row = _wrist_eval(0.0, 0.0).r_m[axis_idx]
     # 目标 +2°：roll 经 MODEL_AXIS_SIGN 取反，pitch 原样
-    dtheta = 0.2 * (scope.MODEL_AXIS_SIGN[0] * 2.0 if axis == "roll"
-                    else scope.pitch_model_deg(2.0))
+    dtheta = 0.2 * (
+        position.MODEL_AXIS_SIGN[0] * 2.0 if axis == "roll" else coordinates.pitch_model_deg(2.0)
+    )
     for cable, motor, base in ((1, 28, 2100), (2, 29, 3100)):
         J = -k[cable] * R_row[cable] * _m.pi / 180.0
         want_up = (J * dtheta) > 0
         assert (sent[motor] > base) == want_up, (motor, sent[motor], base, J * dtheta)
 
 
-@pytest.mark.parametrize(("sample_age", "c1", "reason"),
-                         [(STALE_MS / 1000.0 + 0.5, 5.0, "过期"),
-                          (0.0, math.nan, "无效"), (0.0, 30.0, "过载")])
-def test_c1_position_stops_before_sending_on_bad_tension(c1_position, monkeypatch,
-                                                         sample_age, c1, reason):
+@pytest.mark.parametrize(
+    ("sample_age", "c1", "reason"),
+    [(STALE_MS / 1000.0 + 0.5, 5.0, "过期"), (0.0, math.nan, "无效"), (0.0, 30.0, "过载")],
+)
+def test_c1_position_stops_before_sending_on_bad_tension(
+    c1_position, monkeypatch, sample_age, c1, reason
+):
     w, sent = c1_position
     w._tension_last = (time.perf_counter() - sample_age, [c1, 2.0, 2.0])
     assert reason in w._start_cl_gate_reason()
     w._cl_tick()
     assert reason in w._cl_stop_request
     if reason == "过载":
-        assert w.estop_latched and w.rx_thread.frames == [scope.build_stop_cmd()]
+        assert w.estop_latched and w.rx_thread.frames == [protocol.build_stop_cmd()]
     assert not sent
 
 
@@ -420,7 +448,7 @@ def test_c1_position_can_start_and_stop_from_panel(c1_position, monkeypatch):
         def wait(self, timeout):
             return True
 
-    monkeypatch.setattr(scope, "_ClLoopThread", OneTick)
+    monkeypatch.setattr(workers, "_ClLoopThread", OneTick)
     w._tension_last = (time.perf_counter(), [4.0, 2.0, 2.0])
     w.cl_btn.click()
     try:
@@ -458,14 +486,14 @@ def test_c1_position_feedforward_channels_are_independent(c1_position):
     w._c1_position_edits["pitch_tgt"].setText("2")
     w._cl_tick()
     assert sent == {27: 1100, 28: 2105, 29: 3105}
-    assert w._c1_diag_rows[-1][14] == 0.0       # C1 FF 关闭
+    assert w._c1_diag_rows[-1][14] == 0.0  # C1 FF 关闭
 
     w._c1_position_edits["pos_ff_pitch"].setText("0")
     w._c1_position_edits["c1_pos_ff"].setText("0.5")
-    w._enc_filt_raw[17] -= 2.0                   # 模型 pitch 变大，C1 绳路变长
+    w._enc_filt_raw[17] -= 2.0  # 模型 pitch 变大，C1 绳路变长
     sent.clear()
     w._cl_tick()
-    assert sent[27] < 1100                       # counts 减小为放绳
+    assert sent[27] < 1100  # counts 减小为放绳
     assert sent[28] == 2100 and sent[29] == 3100
     assert w._c1_diag_rows[-1][14] < 0.0
 
@@ -480,7 +508,7 @@ def test_c1_position_exports_its_own_diagnostics(c1_position, monkeypatch):
         exported.update(name=name, **kwargs)
         return name
 
-    monkeypatch.setattr(scope, "dump_csv", capture)
+    monkeypatch.setattr(exports, "dump_csv", capture)
     w._export_diag_csv()
     assert exported["name"].startswith("diag_c1_position_")
     assert len(exported["header"]) == len(exported["columns"])
@@ -491,17 +519,24 @@ def test_c1_position_exports_its_own_diagnostics(c1_position, monkeypatch):
 
 def test_hybrid_scales_each_axis_feedforward_independently(c1_position, monkeypatch):
     w, sent = c1_position
-    fields = {"roll_tgt": "2", "pitch_tgt": "3", "pos_ff": "0.2",
-              "pos_ff_pitch": "0.7", "pos_kp": "0", "pos_step": "1000"}
+    fields = {
+        "roll_tgt": "2",
+        "pitch_tgt": "3",
+        "pos_ff": "0.2",
+        "pos_ff_pitch": "0.7",
+        "pos_kp": "0",
+        "pos_step": "1000",
+    }
     for key, value in fields.items():
         w._c1_position_edits[key].setText(value)
     w._cl_tick()
 
-    target = wrist_eval(math.radians(scope.MODEL_AXIS_SIGN[0] * 2),
-                        math.radians(scope.pitch_model_deg(3)))
+    target = wrist_eval(
+        math.radians(position.MODEL_AXIS_SIGN[0] * 2), math.radians(coordinates.pitch_model_deg(3))
+    )
     actual = wrist_eval(0.0, 0.0)
     # 单段几何下逐轴弦要沿单轴探测求（s_m[PITCH] 恒 0，不能直接相减）
-    roll_only = wrist_eval(math.radians(scope.MODEL_AXIS_SIGN[0] * 2), 0.0)
+    roll_only = wrist_eval(math.radians(position.MODEL_AXIS_SIGN[0] * 2), 0.0)
 
     def total(out, i):
         return out.s_m[0][i] + out.s_m[1][i]
@@ -515,7 +550,7 @@ def test_hybrid_scales_each_axis_feedforward_independently(c1_position, monkeypa
 
     w._cl_tick()
     exported = {}
-    monkeypatch.setattr(scope, "dump_csv", lambda name, **kw: exported.update(kw) or name)
+    monkeypatch.setattr(exports, "dump_csv", lambda name, **kw: exported.update(kw) or name)
     w._export_diag_csv()
     columns = dict(zip(exported["header"], exported["columns"]))
     assert columns["roll_ff_gain"] == [0.2, 0.2]
@@ -524,8 +559,13 @@ def test_hybrid_scales_each_axis_feedforward_independently(c1_position, monkeypa
 
 def test_hybrid_accepts_high_pi_gains_with_output_limits(c1_position):
     w, sent = c1_position
-    fields = {"roll_tgt": "2", "pos_kp": "8", "pos_ki": "150",
-              "c1_pos_kp": "12000", "c1_pos_ki": "14000"}
+    fields = {
+        "roll_tgt": "2",
+        "pos_kp": "8",
+        "pos_ki": "150",
+        "c1_pos_kp": "12000",
+        "c1_pos_ki": "14000",
+    }
     for key, value in fields.items():
         w._c1_position_edits[key].setText(value)
     for edit, value in zip(w._hybrid_pi_edits[1], ("9", "110", "7", "120")):
@@ -553,7 +593,7 @@ def test_c1_position_layout_keeps_separate_gains(c1_position, monkeypatch):
     w._c1_position_edits["pos_kp"].setText("0.31")
     w._c1_position_edits["c1_pos_ff"].setText("0.2")
     saved = {}
-    monkeypatch.setattr(scope, "save_layout_json", saved.update)
+    monkeypatch.setattr(exports, "save_layout_json", saved.update)
     monkeypatch.delenv("QT_QPA_PLATFORM")
     w._save_layout()
     assert saved["cl_params"]["kp"] == "0.7"
@@ -562,7 +602,7 @@ def test_c1_position_layout_keeps_separate_gains(c1_position, monkeypatch):
     assert saved["c1_position_params"]["c1_pos_ff"] == "0.2"
 
     w._c1_position_edits["pos_kp"].setText("0")
-    monkeypatch.setattr(scope, "load_layout_json", lambda: saved)
+    monkeypatch.setattr(exports, "load_layout_json", lambda: saved)
     w._load_layout()
     assert w._read_c1_position_params().angles.kp == pytest.approx(0.31)
     assert w._read_c1_position_params().c1.ff_gain == pytest.approx(0.2)
@@ -570,7 +610,9 @@ def test_c1_position_layout_keeps_separate_gains(c1_position, monkeypatch):
 
 def test_hybrid_migrates_old_shared_feedforward_gain(c1_position, monkeypatch):
     w, _ = c1_position
-    monkeypatch.setattr(scope, "load_layout_json", lambda: {"c1_position_params": {"pos_ff": "0.4"}})
+    monkeypatch.setattr(
+        exports, "load_layout_json", lambda: {"c1_position_params": {"pos_ff": "0.4"}}
+    )
     w._load_layout()
     assert w._read_c1_position_params().angles.ff_axis_gains == (0.4, 0.4)
 
@@ -585,7 +627,7 @@ def test_hybrid_stops_on_angle_cable_overload(c1_position, monkeypatch):
     w._tension_last = (time.perf_counter(), [5.0, 5.0, 77.7])
     w._cl_tick()
     assert w.estop_latched and "过载" in w._cl_stop_request
-    assert w.rx_thread.frames == [scope.build_stop_cmd()]
+    assert w.rx_thread.frames == [protocol.build_stop_cmd()]
     assert not sent, "过载时不应继续下发"
 
 
@@ -634,7 +676,7 @@ def test_hybrid_c2_return_axis_ff_and_cable_pi_are_independent(c1_position, axis
     改为断言可移植的性质：返回缆不动、至少一根角度缆动。
     """
     w, _ = c1_position
-    w.cl_return_cable_combo.setCurrentIndex(1)          # C2 当返回缆
+    w.cl_return_cable_combo.setCurrentIndex(1)  # C2 当返回缆
     w._tension_last = (time.perf_counter(), [2.0, 5.0, 2.0])
     w._c1_position_edits[("pos_ff", "pos_ff_pitch")[axis]].setText("0.5")
     w._c1_position_edits["pos_step"].setText("100")
@@ -648,22 +690,23 @@ def test_hybrid_c2_return_axis_ff_and_cable_pi_are_independent(c1_position, axis
     w._hybrid_pi_edits[2][axis * 2].setText("1")
     w._cl_tick()
     assert w.targets[28] == 2100, "返回缆 C2 不该被角度环驱动"
-    assert any(w.targets[m] != b for m, b in ((27, 1100), (29, 3100))), \
+    assert any(w.targets[m] != b for m, b in ((27, 1100), (29, 3100))), (
         "至少一根角度缆应被逐缆 PI 推动"
+    )
 
     w._hybrid_ff_checks[axis].setChecked(True)
     w._cl_tick()
     assert w.targets[28] == 2100, "返回缆在开前馈后仍不该动"
-    assert any(w.targets[m] != b for m, b in ((27, 1100), (29, 3100))), \
-        "开前馈后角度缆应继续被推动"
+    assert any(w.targets[m] != b for m, b in ((27, 1100), (29, 3100))), "开前馈后角度缆应继续被推动"
 
 
 def test_hybrid_uses_angle_cables_for_rank_check(c1_position, monkeypatch):
     w, _ = c1_position
     from types import SimpleNamespace
 
-    result = SimpleNamespace(math_valid=True, angle_in_range=True,
-                             r_m=((1.0, 0.0, 0.0), (0.0, 1.0, 2.0)))
+    result = SimpleNamespace(
+        math_valid=True, angle_in_range=True, r_m=((1.0, 0.0, 0.0), (0.0, 1.0, 2.0))
+    )
     # 本测试隔离两根角度绳的秩判定；该合成矩阵本身没有全正预紧方向。
     monkeypatch.setattr(w, "_force_geo", lambda *unused: (result, None))
     assert w._c1_position_geometry(0, 0, 0) is None
@@ -683,14 +726,14 @@ def test_hybrid_role_profiles_and_position_settings_survive_reload(c1_position, 
     w._hybrid_ff_checks[1].setChecked(False)
 
     saved = {}
-    monkeypatch.setattr(scope, "save_layout_json", saved.update)
+    monkeypatch.setattr(exports, "save_layout_json", saved.update)
     monkeypatch.delenv("QT_QPA_PLATFORM")
     w._save_layout()
     saved_layout = dict(saved)
     assert saved_layout["c1_position_params"]["c1_pos_kp"] == "12"
     w.cl_return_cable_combo.setCurrentIndex(0)
     assert w._read_c1_position_params().c1.kp == 12
-    monkeypatch.setattr(scope, "load_layout_json", lambda: saved_layout)
+    monkeypatch.setattr(exports, "load_layout_json", lambda: saved_layout)
     w._load_layout()
     params = w._read_c1_position_params()
     assert params.return_cable == 1
@@ -723,7 +766,7 @@ def test_hybrid_c2_return_routes_targets_and_diagnostics(c1_position, monkeypatc
     assert samples[-1][1]["c1_tgt"] is None
 
     exported = {}
-    monkeypatch.setattr(scope, "dump_csv", lambda name, **kw: exported.update(kw) or name)
+    monkeypatch.setattr(exports, "dump_csv", lambda name, **kw: exported.update(kw) or name)
     w._export_diag_csv()
     cols = dict(zip(exported["header"], exported["columns"]))
     assert cols["return_cable"] == [2, 2]
