@@ -1,6 +1,6 @@
 # 代码来源与许可范围
 
-本项目由 CAIERGOU 维护。`OPEN_V1` 从 [mmhand-wrist-control 的 c9a8ee1](https://github.com/3258963/mmhand-wrist-control/commit/c9a8ee16c25aaa610e0f3f88fc1a7216a00b692e) 整理而来，独立保存发布记录。项目自有代码、示例和原创说明使用 [MIT 许可](LICENSE)。下列上游文件及第三方材料各自遵循原许可。
+本项目由 CAIERGOU 维护。`OPEN_V1` 从 [mmhand-wrist-control 的 c9a8ee1](https://github.com/3258963/mmhand-wrist-control/commit/c9a8ee16c25aaa610e0f3f88fc1a7216a00b692e) 整理而来，独立保存发布记录。项目自有代码、示例、离线实验台、原创图示与说明使用 [MIT 许可](LICENSE)。下列上游文件及第三方材料各自遵循原许可。
 
 ## MM-Hand 上游
 

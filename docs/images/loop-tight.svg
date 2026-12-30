@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="355" viewBox="0 0 1100 355" role="img" aria-labelledby="title desc" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title id="title">张紧闭环</title><desc id="desc">同一个预紧量随姿态重新分配。磁编姿态更新 R 和 n，三路张力反馈进入内环，ABS 提供本拍基准。没有全正方向或目标越界时拒绝启动或停环。零绳合力矩仍可能受外力影响。</desc>
+<defs>
+<marker id="cmd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43616f"/></marker>
+<marker id="fb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#006c61"/></marker>
+</defs>
+<rect x="0" y="0" width="1100" height="355" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="32" y="46" fill="#123846" font-weight="650" font-size="28" text-anchor="start">03   张紧控制</text>
+<text x="248" y="45" fill="#43616f" font-weight="400" font-size="22" text-anchor="start">同一个预紧量随姿态重新分配</text>
+<rect x="30" y="77" width="236" height="129" rx="14" fill="#edf4fc" stroke="#c2d8ed" stroke-width="1.5"/>
+<text x="148.0" y="114" fill="#2a5a98" font-weight="650" font-size="22" text-anchor="middle">预紧目标 t</text>
+<text x="148.0" y="151" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">一个标量，单位 N</text>
+<text x="148.0" y="180" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">核对张力上下界</text>
+<path d="M267 141h28" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<rect x="298" y="77" width="236" height="129" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="416.0" y="114" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">求正零空间</text>
+<text x="416.0" y="151" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">R(q) n = 0</text>
+<text x="416.0" y="180" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">检查 t 的可行区间</text>
+<path d="M535 141h28" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<rect x="566" y="77" width="236" height="129" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="684.0" y="114" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">张力内环</text>
+<text x="684.0" y="151" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">三绳目标 f = t n</text>
+<text x="684.0" y="180" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">逐绳误差 → PI</text>
+<path d="M803 141h28" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<rect x="834" y="77" width="236" height="129" rx="14" fill="#163d4c" stroke="#163d4c" stroke-width="1.5"/>
+<text x="952.0" y="114" fill="#ffffff" font-weight="650" font-size="22" text-anchor="middle">P4 绝对位置</text>
+<text x="952.0" y="151" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">实测 ABS 加增量</text>
+<text x="952.0" y="180" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">保护检查 → 0xD3</text>
+<path d="M952 207V231H416V209" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<path d="M684 231V209" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<text x="550" y="261" fill="#006c61" font-weight="400" font-size="18" text-anchor="middle">磁编姿态更新 R 和 n，三路张力反馈进入内环，ABS 提供本拍基准</text>
+<rect x="30" y="279" width="1040" height="55" rx="10" fill="#fff4e6" stroke="none" stroke-width="1.5"/>
+<text x="51" y="314" fill="#a14314" font-weight="650" font-size="18" text-anchor="start">边界</text>
+<text x="118" y="314" fill="#a14314" font-weight="400" font-size="18" text-anchor="start">没有全正方向或目标越界时拒绝启动或停环。零绳合力矩仍可能受外力影响。</text>
+</svg>

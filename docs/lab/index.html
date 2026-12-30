@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <title>三绳腕部实验台 · MMHand V4</title>
+  <link rel="stylesheet" href="lab.css">
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 48 48" width="42" height="42" aria-hidden="true">
+      <rect width="48" height="48" rx="13" fill="#133948"/>
+      <g fill="none" stroke="#ecfaf9" stroke-width="1.8">
+        <path d="M24 9 9 34H39ZM24 9V24L9 34M24 24 39 34"/>
+        <circle cx="24" cy="24" r="4" fill="#133948"/>
+      </g>
+      <circle cx="24" cy="9" r="4" fill="#5fe3c0"/><circle cx="9" cy="34" r="4" fill="#91bfff"/>
+      <circle cx="39" cy="34" r="4" fill="#ffb067"/>
+    </svg>
+    <div><small>MMHAND　/　WRIST LAB　·　V4</small><h1>三绳腕部实验台</h1></div>
+    <div class="tag">离线计算 · 无设备连接</div>
+    <button id="reset">重置本模式</button>
+  </header>
+  <noscript>请在允许本地 JavaScript 的浏览器中打开此页。</noscript>
+  <div id="modes" role="group" aria-label="控制模式"></div>
+  <div id="explain"></div>
+  <section class="dashboard">
+    <div class="panel controls">
+      <h2>模型姿态 <span>角度 / °</span></h2>
+      <div id="pose-controls"></div>
+      <p id="ui-pose"></p>
+      <h2 id="param-title"></h2>
+      <div id="mode-controls"></div>
+      <div id="presets"></div>
+      <p id="guide"></p>
+    </div>
+    <div class="panel stage">
+      <div class="stage-head">
+        <h2>空间绳路</h2>
+        <div id="views" role="group" aria-label="视角">
+          <button data-view="iso" aria-pressed="true">斜视</button>
+          <button data-view="front" aria-pressed="false">正视</button>
+          <button data-view="side" aria-pressed="false">侧视</button>
+        </div>
+      </div>
+      <div class="canvas-box">
+        <canvas id="scene" aria-label="三维绳路。可拖动改变视角，各绳长度与力臂见下表。"></canvas>
+      </div>
+      <div id="legend" role="group" aria-label="单击突出对应绳路"></div>
+      <div class="footnote">拖动旋转视角 · 点击绳号高亮 · 外形为结构示意</div>
+    </div>
+    <div class="panel readout">
+      <h2 id="result-title">三绳目标 <span>N</span></h2>
+      <div id="bars"></div>
+      <div id="numbers"></div>
+      <div id="status" role="status" aria-live="polite"></div>
+      <div class="plot-head"><h2 id="plot-title"></h2></div>
+      <svg id="plot" viewBox="0 0 314 175" role="img" aria-label="当前姿态下的力矩和约束"></svg>
+      <div id="plot-key"></div>
+    </div>
+  </section>
+  <section class="panel metrics">
+    <h2>几何与分配 <span id="range"></span></h2>
+    <table>
+      <thead><tr><th scope="col">模型坐标</th><th scope="col">C1 · M27</th><th scope="col">C2 · M28</th><th scope="col">C3 · M29</th></tr></thead>
+      <tbody id="geometry"></tbody>
+    </table>
+    <div class="footnote">ΔL 相对模型零位。两行力臂是 R 的行，列序为 C1、C2、C3。n 是零力矩时的单位预紧方向。</div>
+  </section>
+  <details>
+    <summary>如何读图、复算和理解限制</summary>
+    <p>姿态滑杆与 Python 算例使用模型角。假设标定偏置为零，界面横滚与模型横滚反号，俯仰同号。目标角、请求和回算力矩使用界面方向。拖动视角只改变投影。</p>
+    <p>三维图显示实际 V4 导向点和线段。底座、腕环和掌部的轮廓用于辨认刚体。模型中同一刚体上的绳段长度恒定，跨刚体段贡献力臂。R = −(∂L/∂q)ᵀ，τ = Rf，t = nᵀf。</p>
+    <p>力矩图的绿色区域把示例张力范围内的三绳组合投影到两轴。虚线交点为零力矩。力矩与阻抗页还要求 t ≥ 预紧下限。零力矩时预紧下限过高会拒绝分配，此时隐藏区域。两轴刻度独立，比例上限另作用于请求。张力在 0.5 至 29 N 之间仅为算例条件。位置模式不推算受力。</p>
+    <p>所有页面展示静力计算或单次控制计算。没有模拟电机跟随、接触、绳材弹性、传感器噪声、通信或保护状态机。这里的数值不能直接用作实机参数。演示不会读写串口。</p>
+    <p>在源码根目录运行 <code>python -m examples.preload_demo</code> 可复算零位张紧及力矩。算法和适用范围见源码中的《手腕控制原理与算法详解》。</p>
+  </details>
+  <footer>MMHand Wrist Control　·　CAIERGOU　·　MIT　/　仅供教学，未进行实机验收</footer>
+</main>
+<script src="v4-data.js"></script>
+<script src="model.js"></script>
+<script src="scene.js"></script>
+<script src="lab.js"></script>
+</body>
+</html>

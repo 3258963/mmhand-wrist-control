@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="510" viewBox="0 0 1100 510" role="img" aria-labelledby="title desc" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title id="title">腕部系统连接</title><desc id="desc">主机分别与 P4 和张力变送器通信。姿态采集走 CAN，舵机走适配总线。</desc>
+<defs>
+<marker id="cmd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43616f"/></marker>
+<marker id="fb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#006c61"/></marker>
+</defs>
+<rect x="0" y="0" width="1100" height="510" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="32" y="46" fill="#123846" font-weight="650" font-size="28" text-anchor="start">硬件连接</text>
+<text x="248" y="45" fill="#43616f" font-weight="400" font-size="22" text-anchor="start">两条主机链路，独立采集张力</text>
+<rect x="30" y="168" width="213" height="133" rx="14" fill="#163d4c" stroke="#163d4c" stroke-width="1.5"/>
+<text x="136.5" y="205" fill="#ffffff" font-weight="650" font-size="22" text-anchor="middle">电脑上位机</text>
+<text x="136.5" y="242" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">V4 几何与六种模式</text>
+<text x="136.5" y="271" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">反馈、保护与记录</text>
+<rect x="386" y="92" width="288" height="130" rx="14" fill="#edf4fc" stroke="#c2d8ed" stroke-width="1.5"/>
+<text x="530.0" y="129" fill="#2a5a98" font-weight="650" font-size="22" text-anchor="middle">ESP32-P4</text>
+<text x="530.0" y="166" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">活动域 0x38000000</text>
+<text x="530.0" y="195" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">只改 M27 至 M29</text>
+<rect x="386" y="293" width="288" height="130" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="530.0" y="330" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">ZNSV6-F8-485</text>
+<text x="530.0" y="367" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">Modbus RTU 地址 1</text>
+<text x="530.0" y="396" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">使用 CH1、CH2、CH3</text>
+<rect x="826" y="74" width="244" height="92" rx="14" fill="#f7fafb" stroke="#c1d3da" stroke-width="1.5"/>
+<text x="948.0" y="106" fill="#123846" font-weight="650" font-size="22" text-anchor="middle">角度采集节点</text>
+<text x="948.0" y="136" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">J16 横滚、J17 俯仰</text>
+<rect x="826" y="184" width="244" height="92" rx="14" fill="#f7fafb" stroke="#c1d3da" stroke-width="1.5"/>
+<text x="948.0" y="216" fill="#123846" font-weight="650" font-size="22" text-anchor="middle">三台腕部舵机</text>
+<text x="948.0" y="246" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">M27 / M28 / M29</text>
+<rect x="826" y="312" width="244" height="92" rx="14" fill="#f7fafb" stroke="#c1d3da" stroke-width="1.5"/>
+<text x="948.0" y="344" fill="#123846" font-weight="650" font-size="22" text-anchor="middle">三路测力传感器</text>
+<text x="948.0" y="374" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">C1 / C2 / C3</text>
+<path d="M245 194H382" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)" marker-start="url(#cmd)"/>
+<path d="M245 273H315V360H382" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)" marker-start="url(#fb)"/>
+<text x="315" y="147" fill="#2a5a98" font-weight="650" font-size="17" text-anchor="middle">主控串口</text>
+<text x="315" y="174" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">921600</text>
+<text x="204" y="360" fill="#006c61" font-weight="650" font-size="17" text-anchor="middle">USB 转 RS-485</text>
+<text x="204" y="386" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">独立端口</text>
+<path d="M824 139H677" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<text x="751" y="92" fill="#006c61" font-weight="650" font-size="17" text-anchor="middle">CAN 收发器</text>
+<text x="751" y="120" fill="#43616f" font-weight="400" font-size="16" text-anchor="middle">1 Mbit/s</text>
+<path d="M676 210H692V260H823" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)" marker-start="url(#cmd)"/>
+<text x="757" y="202" fill="#2a5a98" font-weight="650" font-size="17" text-anchor="middle">半双工适配</text>
+<text x="757" y="232" fill="#43616f" font-weight="400" font-size="16" text-anchor="middle">1 Mbaud</text>
+<path d="M824 361H677" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<text x="750" y="341" fill="#006c61" font-weight="650" font-size="17" text-anchor="middle">测力信号</text>
+<rect x="30" y="436" width="1040" height="55" rx="10" fill="#fff4e6" stroke="none" stroke-width="1.5"/>
+<text x="51" y="471" fill="#a14314" font-weight="650" font-size="18" text-anchor="start">边界</text>
+<text x="118" y="471" fill="#a14314" font-weight="400" font-size="18" text-anchor="start">仅表示逻辑通道。电源、电平、收发器、终端电阻及独立急停须根据实物核验。</text>
+</svg>

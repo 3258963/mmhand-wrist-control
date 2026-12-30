@@ -8,6 +8,7 @@ from xml.etree import ElementTree
 import pytest
 
 from tools import generate_upper_protocol
+from tools.wrist_tension_sim import simulate
 from wrist.control.allocation import TDA_PRELOAD_RAISED, allocation_step
 from wrist.control.coordinates import ui_to_model_torque
 from wrist.geometry.model import positive_null_direction, wrist_eval
@@ -64,3 +65,28 @@ def test_protocol_constants_match_schema():
     outputs = generate_upper_protocol.build_outputs(generate_upper_protocol.DEFAULT_SCHEMA)
     for path, expected in outputs.items():
         assert path.read_text(encoding="utf8") == expected, path.name
+
+
+def test_tutorial_diagrams_cover_each_mode():
+    tutorial = (DOCS / "手腕控制原理与算法详解.md").read_text(encoding="utf-8")
+    diagrams = re.findall(r"\]\(images/loop-([a-z0-9_]+)\.svg\)", tutorial)
+    assert diagrams == [mode.key for mode in MODES]
+    for mode in MODES:
+        root = ElementTree.parse(DOCS / "images" / f"loop-{mode.key}.svg")
+        assert mode.name in root.findtext(".//{*}title")
+        assert "0xD3" in "".join(root.getroot().itertext())
+
+
+@pytest.mark.parametrize(
+    ("gain", "beta", "tick"), [(0.05, 1, 4), (0.05, 0.2, 24), (-0.05, 1, None)]
+)
+def test_published_step_response_uses_post_step_samples(gain, beta, tick):
+    result = simulate(gain, 10, 10, beta=beta, noise=0, ticks=100)
+    assert result["metrics"]["t90"] == tick
+    chart = ElementTree.parse(DOCS / "images/step-response.svg")
+    case = {4: 0, 24: 1, None: 2}[tick]
+    series = chart.find(f".//{{*}}polyline[@id='case-{case}']")
+    points = [tuple(map(float, p.split(","))) for p in series.get("points").split()]
+    for i, ((x, y), f) in enumerate(zip(points, [1.0, *result["trace"]["f"]], strict=True)):
+        assert x == pytest.approx(82 + 6.38 * i)
+        assert y == pytest.approx(389 - 127 * f, abs=0.01)

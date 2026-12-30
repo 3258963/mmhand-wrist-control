@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="457" viewBox="0 0 1100 457" role="img" aria-labelledby="title desc" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title id="title">混合闭环</title><desc id="desc">一根绳控张力，另外两根控位置。磁编驱动角度环和静力检查，复位绳张力进入独立 PID，仍监测三路张力和 ABS。另两绳的静力张力只用于估计可行区间。最后用复位绳输出覆盖对应槽位。</desc>
+<defs>
+<marker id="cmd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43616f"/></marker>
+<marker id="fb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#006c61"/></marker>
+</defs>
+<rect x="0" y="0" width="1100" height="457" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="32" y="46" fill="#123846" font-weight="650" font-size="28" text-anchor="start">06   混合控制</text>
+<text x="248" y="45" fill="#43616f" font-weight="400" font-size="22" text-anchor="start">一根绳控张力，另外两根控位置</text>
+<rect x="30" y="114" width="206" height="129" rx="14" fill="#edf4fc" stroke="#c2d8ed" stroke-width="1.5"/>
+<text x="133.0" y="151" fill="#2a5a98" font-weight="650" font-size="22" text-anchor="middle">目标与选择</text>
+<text x="133.0" y="188" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">两轴角度目标</text>
+<text x="133.0" y="217" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">复位绳与目标张力</text>
+<rect x="279" y="78" width="230" height="84" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="394.0" y="110" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">位置计算</text>
+<text x="394.0" y="140" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">角度误差与几何补偿</text>
+<rect x="279" y="196" width="230" height="84" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="394.0" y="228" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">静力检查</text>
+<text x="394.0" y="258" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">区间非空，限幅可选</text>
+<rect x="548" y="78" width="211" height="84" rx="14" fill="#f7fafb" stroke="#c1d3da" stroke-width="1.5"/>
+<text x="653.5" y="110" fill="#123846" font-weight="650" font-size="22" text-anchor="middle">两根角度绳</text>
+<text x="653.5" y="140" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">保留两路位置目标</text>
+<rect x="548" y="196" width="211" height="84" rx="14" fill="#f7fafb" stroke="#c1d3da" stroke-width="1.5"/>
+<text x="653.5" y="228" fill="#123846" font-weight="650" font-size="22" text-anchor="middle">一根复位绳</text>
+<text x="653.5" y="258" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">独立张力 PID</text>
+<rect x="806" y="114" width="264" height="129" rx="14" fill="#163d4c" stroke="#163d4c" stroke-width="1.5"/>
+<text x="938.0" y="151" fill="#ffffff" font-weight="650" font-size="22" text-anchor="middle">合并三路输出</text>
+<text x="938.0" y="188" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">实测 ABS 与保护检查</text>
+<text x="938.0" y="217" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">P4 绝对位置帧 0xD3</text>
+<path d="M236 179H257V120H276" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<path d="M510 120H545" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<path d="M760 120H782V150H803" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<path d="M236 179H257V238H276" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<path d="M510 238H545" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<path d="M760 238H782V211H803" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<path d="M938 244V321H267V145H276" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<path d="M394 321V282" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<path d="M654 321V282" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<text x="550" y="358" fill="#006c61" font-weight="400" font-size="18" text-anchor="middle">磁编驱动角度环和静力检查，复位绳张力进入独立 PID，仍监测三路张力和 ABS</text>
+<rect x="30" y="380" width="1040" height="55" rx="10" fill="#fff4e6" stroke="none" stroke-width="1.5"/>
+<text x="51" y="415" fill="#a14314" font-weight="650" font-size="18" text-anchor="start">边界</text>
+<text x="118" y="415" fill="#a14314" font-weight="400" font-size="18" text-anchor="start">另两绳的静力张力只用于估计可行区间。最后用复位绳输出覆盖对应槽位。</text>
+</svg>

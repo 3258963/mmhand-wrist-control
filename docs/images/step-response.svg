@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="490" viewBox="0 0 1100 490" role="img" aria-labelledby="title desc" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title id="title">单绳张力阶跃响应仿真</title><desc id="desc">初始 1 N，目标 2 N。三条曲线均由离线工具生成，无实物测量。</desc>
+<defs>
+<marker id="cmd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43616f"/></marker>
+<marker id="fb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#006c61"/></marker>
+</defs>
+<rect x="0" y="0" width="1100" height="490" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="32" y="46" fill="#123846" font-weight="650" font-size="28" text-anchor="start">单绳阶跃响应</text>
+<text x="248" y="45" fill="#43616f" font-weight="400" font-size="22" text-anchor="start">仿真输入从 1 N 变到 2 N，初始时刻为第 0 拍</text>
+<text x="32" y="88" fill="#43616f" font-weight="650" font-size="17" text-anchor="start">张力 / N</text>
+<rect x="82" y="122.3" width="638" height="25.39999999999999" rx="0" fill="#e1f5ef" stroke="none" stroke-width="1.5"/>
+<text x="49" y="395" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0</text>
+<polyline points="82,389 720,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="49" y="331.5" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0.5</text>
+<polyline points="82,325.5 720,325.5" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="49" y="268" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">1</text>
+<polyline points="82,262 720,262" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="49" y="204.5" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">1.5</text>
+<polyline points="82,198.5 720,198.5" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="49" y="141" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">2</text>
+<polyline points="82,135 720,135" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="82.0" y="416" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0.0</text>
+<polyline points="82.0,102 82.0,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="209.6" y="416" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0.2</text>
+<polyline points="209.6,102 209.6,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="337.2" y="416" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0.4</text>
+<polyline points="337.2,102 337.2,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="464.8" y="416" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0.6</text>
+<polyline points="464.8,102 464.8,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="592.4" y="416" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">0.8</text>
+<polyline points="592.4,102 592.4,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<text x="720.0" y="416" fill="#43616f" font-weight="400" font-size="17" text-anchor="middle">1.0</text>
+<polyline points="720.0,102 720.0,389" stroke="#dbe7ec" stroke-width="1" fill="none" stroke-linejoin="round"  />
+<polyline points="82,135 720,135" stroke="#123846" stroke-width="1.8" fill="none" stroke-linejoin="round" stroke-dasharray="6 5" />
+<text x="400" y="448" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">时间 / s</text>
+<text x="763" y="100" fill="#123846" font-weight="650" font-size="21" text-anchor="start">相同 PI 与步长上限</text>
+<polyline points="82.0,262 88.38,230.25 94.76,198.5 101.14,166.75 107.52,147.7 113.9,141.35 120.28,141.35 126.66,141.35 133.04,141.35 139.42,141.35 145.8,141.35 152.18,141.35 158.56,141.35 164.94,141.35 171.32,141.35 177.7,141.35 184.08,135.0 190.46,135.0 196.84,135.0 203.22,135.0 209.6,135.0 215.98,135.0 222.36,135.0 228.74,135.0 235.12,135.0 241.5,135.0 247.88,135.0 254.26,128.65 260.64,128.65 267.02,128.65 273.4,128.65 279.78,128.65 286.16,128.65 292.54,128.65 298.92,128.65 305.3,128.65 311.68,128.65 318.06,128.65 324.44,128.65 330.82,122.3 337.2,128.65 343.58,128.65 349.96,128.65 356.34,128.65 362.72,128.65 369.1,128.65 375.48,128.65 381.86,128.65 388.24,128.65 394.62,128.65 401.0,128.65 407.38,128.65 413.76,122.3 420.14,128.65 426.52,128.65 432.9,128.65 439.28,128.65 445.66,128.65 452.04,128.65 458.42,128.65 464.8,128.65 471.18,128.65 477.56,128.65 483.94,128.65 490.32,128.65 496.7,128.65 503.08,128.65 509.46,122.3 515.84,128.65 522.22,128.65 528.6,128.65 534.98,128.65 541.36,128.65 547.74,128.65 554.12,128.65 560.5,128.65 566.88,128.65 573.26,128.65 579.64,128.65 586.02,128.65 592.4,128.65 598.78,128.65 605.16,128.65 611.54,128.65 617.92,122.3 624.3,128.65 630.68,128.65 637.06,128.65 643.44,128.65 649.82,128.65 656.2,128.65 662.58,128.65 668.96,128.65 675.34,128.65 681.72,128.65 688.1,128.65 694.48,128.65 700.86,128.65 707.24,128.65 713.62,128.65 720.0,128.65" stroke="#006c61" stroke-width="3.3" fill="none" stroke-linejoin="round"  id="case-0"/>
+<circle cx="107.52" cy="147.7" r="5" fill="#006c61" stroke="white" stroke-width="1.5"/>
+<polyline points="763,144 808,144" stroke="#006c61" stroke-width="3.5" fill="none" stroke-linejoin="round"  />
+<text x="819" y="150" fill="#006c61" font-weight="650" font-size="19" text-anchor="start">β = 1.0，方向正确</text>
+<text x="821" y="181" fill="#43616f" font-weight="400" font-size="17" text-anchor="start">第 4 拍首次进入误差带</text>
+<polyline points="82.0,262 88.38,255.65 94.76,249.3 101.14,242.95 107.52,236.6 113.9,230.25 120.28,223.9 126.66,217.55 133.04,211.2 139.42,204.85 145.8,198.5 152.18,192.15 158.56,185.8 164.94,180.72 171.32,176.91 177.7,171.83 184.08,168.02 190.46,164.21 196.84,160.4 203.22,157.86 209.6,155.32 215.98,152.78 222.36,151.51 228.74,148.97 235.12,147.7 241.5,145.16 247.88,143.89 254.26,142.62 260.64,141.35 267.02,141.35 273.4,140.08 279.78,140.08 286.16,138.81 292.54,138.81 298.92,138.81 305.3,137.54 311.68,137.54 318.06,136.27 324.44,136.27 330.82,135.0 337.2,135.0 343.58,135.0 349.96,133.73 356.34,133.73 362.72,132.46 369.1,132.46 375.48,132.46 381.86,131.19 388.24,131.19 394.62,129.92 401.0,129.92 407.38,129.92 413.76,128.65 420.14,128.65 426.52,127.38 432.9,128.65 439.28,127.38 445.66,127.38 452.04,128.65 458.42,127.38 464.8,127.38 471.18,128.65 477.56,127.38 483.94,128.65 490.32,127.38 496.7,127.38 503.08,128.65 509.46,127.38 515.84,127.38 522.22,128.65 528.6,127.38 534.98,128.65 541.36,127.38 547.74,128.65 554.12,127.38 560.5,127.38 566.88,128.65 573.26,127.38 579.64,128.65 586.02,127.38 592.4,128.65 598.78,127.38 605.16,128.65 611.54,127.38 617.92,128.65 624.3,127.38 630.68,128.65 637.06,127.38 643.44,128.65 649.82,127.38 656.2,128.65 662.58,127.38 668.96,128.65 675.34,127.38 681.72,128.65 688.1,127.38 694.48,128.65 700.86,128.65 707.24,127.38 713.62,128.65 720.0,127.38" stroke="#2a5a98" stroke-width="3.3" fill="none" stroke-linejoin="round" stroke-dasharray="10 4" id="case-1"/>
+<circle cx="235.12" cy="147.7" r="5" fill="#2a5a98" stroke="white" stroke-width="1.5"/>
+<polyline points="763,236 808,236" stroke="#2a5a98" stroke-width="3.5" fill="none" stroke-linejoin="round" stroke-dasharray="10 4" />
+<text x="819" y="242" fill="#2a5a98" font-weight="650" font-size="19" text-anchor="start">β = 0.2，方向正确</text>
+<text x="821" y="273" fill="#43616f" font-weight="400" font-size="17" text-anchor="start">第 24 拍首次进入误差带</text>
+<polyline points="82.0,262 88.38,293.75 94.76,325.5 101.14,357.25 107.52,389.0 113.9,389.0 120.28,389.0 126.66,389.0 133.04,389.0 139.42,389.0 145.8,389.0 152.18,389.0 158.56,389.0 164.94,389.0 171.32,389.0 177.7,389.0 184.08,389.0 190.46,389.0 196.84,389.0 203.22,389.0 209.6,389.0 215.98,389.0 222.36,389.0 228.74,389.0 235.12,389.0 241.5,389.0 247.88,389.0 254.26,389.0 260.64,389.0 267.02,389.0 273.4,389.0 279.78,389.0 286.16,389.0 292.54,389.0 298.92,389.0 305.3,389.0 311.68,389.0 318.06,389.0 324.44,389.0 330.82,389.0 337.2,389.0 343.58,389.0 349.96,389.0 356.34,389.0 362.72,389.0 369.1,389.0 375.48,389.0 381.86,389.0 388.24,389.0 394.62,389.0 401.0,389.0 407.38,389.0 413.76,389.0 420.14,389.0 426.52,389.0 432.9,389.0 439.28,389.0 445.66,389.0 452.04,389.0 458.42,389.0 464.8,389.0 471.18,389.0 477.56,389.0 483.94,389.0 490.32,389.0 496.7,389.0 503.08,389.0 509.46,389.0 515.84,389.0 522.22,389.0 528.6,389.0 534.98,389.0 541.36,389.0 547.74,389.0 554.12,389.0 560.5,389.0 566.88,389.0 573.26,389.0 579.64,389.0 586.02,389.0 592.4,389.0 598.78,389.0 605.16,389.0 611.54,389.0 617.92,389.0 624.3,389.0 630.68,389.0 637.06,389.0 643.44,389.0 649.82,389.0 656.2,389.0 662.58,389.0 668.96,389.0 675.34,389.0 681.72,389.0 688.1,389.0 694.48,389.0 700.86,389.0 707.24,389.0 713.62,389.0 720.0,389.0" stroke="#a14314" stroke-width="3.3" fill="none" stroke-linejoin="round" stroke-dasharray="3 4" id="case-2"/>
+<polyline points="763,328 808,328" stroke="#a14314" stroke-width="3.5" fill="none" stroke-linejoin="round" stroke-dasharray="3 4" />
+<text x="819" y="334" fill="#a14314" font-weight="650" font-size="19" text-anchor="start">β = 1.0，方向相反</text>
+<text x="821" y="365" fill="#43616f" font-weight="400" font-size="17" text-anchor="start">第 4 拍降至 0 N</text>
+<text x="760" y="415" fill="#43616f" font-weight="400" font-size="17" text-anchor="start">浅色带为 1.9 至 2.1 N</text>
+<text x="32" y="476" fill="#43616f" font-weight="400" font-size="17" text-anchor="start">模型演示  ·  一拍 10 ms，β 为位置伺服的每拍跟随比例。无测量噪声，保留量化。</text>
+</svg>

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="355" viewBox="0 0 1100 355" role="img" aria-labelledby="title desc" font-family="Microsoft YaHei, PingFang SC, Noto Sans CJK SC, sans-serif">
+<title id="title">力矩闭环</title><desc id="desc">先满足张力限制，再看可实现比例。磁编更新力臂，实测张力反馈到内环并用于力矩回算，ABS 提供本拍基准。α 受用户上限和方向能力共同约束。实际预紧可高于下限，无解时停环。</desc>
+<defs>
+<marker id="cmd" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#43616f"/></marker>
+<marker id="fb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#006c61"/></marker>
+</defs>
+<rect x="0" y="0" width="1100" height="355" rx="0" fill="#fff" stroke="none" stroke-width="1.5"/>
+<text x="32" y="46" fill="#123846" font-weight="650" font-size="28" text-anchor="start">04   力矩控制</text>
+<text x="248" y="45" fill="#43616f" font-weight="400" font-size="22" text-anchor="start">先满足张力限制，再看可实现比例</text>
+<rect x="30" y="77" width="236" height="129" rx="14" fill="#edf4fc" stroke="#c2d8ed" stroke-width="1.5"/>
+<text x="148.0" y="114" fill="#2a5a98" font-weight="650" font-size="22" text-anchor="middle">界面力矩</text>
+<text x="148.0" y="151" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">两轴请求、比例上限</text>
+<text x="148.0" y="180" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">预紧下限与可选修正</text>
+<path d="M267 141h28" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<rect x="298" y="77" width="236" height="129" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="416.0" y="114" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">分配回调</text>
+<text x="416.0" y="151" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">换号后求 α 和 t</text>
+<text x="416.0" y="180" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">R f = α τ 请求</text>
+<path d="M535 141h28" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<rect x="566" y="77" width="236" height="129" rx="14" fill="#dcf3ec" stroke="#a7dbca" stroke-width="1.5"/>
+<text x="684.0" y="114" fill="#006c61" font-weight="650" font-size="22" text-anchor="middle">张力内环</text>
+<text x="684.0" y="151" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">目标 f − 实测 f</text>
+<text x="684.0" y="180" fill="#43616f" font-weight="400" font-size="18" text-anchor="middle">逐绳 PI 与可选补偿</text>
+<path d="M803 141h28" stroke="#43616f" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#cmd)"/>
+<rect x="834" y="77" width="236" height="129" rx="14" fill="#163d4c" stroke="#163d4c" stroke-width="1.5"/>
+<text x="952.0" y="114" fill="#ffffff" font-weight="650" font-size="22" text-anchor="middle">P4 绝对位置</text>
+<text x="952.0" y="151" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">实测 ABS 加增量</text>
+<text x="952.0" y="180" fill="#e7f6fb" font-weight="400" font-size="18" text-anchor="middle">保护检查 → 0xD3</text>
+<path d="M952 207V231H416V209" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<path d="M684 231V209" stroke="#006c61" fill="none" stroke-width="2.4" stroke-linejoin="round" marker-end="url(#fb)"/>
+<text x="550" y="261" fill="#006c61" font-weight="400" font-size="18" text-anchor="middle">磁编更新力臂，实测张力反馈到内环并用于力矩回算，ABS 提供本拍基准</text>
+<rect x="30" y="279" width="1040" height="55" rx="10" fill="#fff4e6" stroke="none" stroke-width="1.5"/>
+<text x="51" y="314" fill="#a14314" font-weight="650" font-size="18" text-anchor="start">边界</text>
+<text x="118" y="314" fill="#a14314" font-weight="400" font-size="18" text-anchor="start">α 受用户上限和方向能力共同约束。实际预紧可高于下限，无解时停环。</text>
+</svg>

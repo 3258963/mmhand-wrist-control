@@ -1,4 +1,4 @@
-"""张力控制离线仿真 —— 不接实机、不连串口，用**真实的律**驱动一个假想被控对象。
+"""单绳张力离线仿真。用项目的张力控制律驱动假想对象，不连接设备。
 
 用法（在 项目根目录 下）：
     # 1) 预设矩阵 + 两张图（默认）
@@ -20,7 +20,7 @@
     测量：      f_meas = f_true + N(0, σ) ，再量化到 1 raw = 0.0098 N
 
 符号约定：S > 0 = trim 方向填对了（counts↑ ⇒ 该缆张力↑）；
-          S < 0 = trim 方向填反了 —— 用来复现"错符号 = 飞车"。
+          S < 0 表示方向相反，用来模拟反馈方向错误。
 """
 
 from __future__ import annotations
@@ -60,6 +60,8 @@ def simulate(
     seed: int = 0,
 ) -> dict:
     """跑一次单缆闭环，返回轨迹与指标。"""
+    if ticks <= 0:
+        raise ValueError("仿真拍数必须大于 0")
     rng = random.Random(seed)
     p = WristTensionParams(
         f_target=(target, target, target),
@@ -106,11 +108,11 @@ def simulate(
         tr["trim"].append(cmd)
         tr["target"].append(target)
 
-    return {"trace": tr, "metrics": _metrics(tr["f"], target)}
+    return {"trace": tr, "metrics": _metrics(tr["f"], target, f0)}
 
 
-def _metrics(f_list, target: float) -> dict:
-    """收敛拍数 / 过冲 / 稳态误差 / 末段幅度（极限环）/ 过载 / 发散。"""
+def _metrics(f_list, target: float, f0: float) -> dict:
+    """按执行后的样本统计首次入带拍数、峰值和末段误差。"""
     n = len(f_list)
     peak = max(f_list) if f_list else 0.0
     over = peak >= F_MAX * 0.999
@@ -127,17 +129,17 @@ def _metrics(f_list, target: float) -> dict:
         else 0
     )
 
-    # t90：第一次进入"距目标 10%"的时刻（比"连续 100 拍在带内"稳，不被噪声打断）
-    band = 0.1 * abs(target - f_list[0]) if f_list else 0.1
-    t90 = None
-    for i, v in enumerate(f_list):
-        if abs(v - target) <= max(band, 0.02):
-            t90 = i
-            break
+    # f_list[0] 已经走完第一拍。容差按原始阶跃幅度算，最小 0.02 N。
+    band = max(0.1 * abs(target - f0), 0.02)
+    t90 = next(
+        (i for i, v in enumerate([f0, *f_list]) if abs(v - target) <= band + 1e-12),
+        None,
+    )
     return {
         "diverged": diverged,
         "overload": over,
         "t90": t90,
+        "ticks": n,
         "ripple": ripple,
         "ss_err": ss_err,
         "peak": peak,
@@ -160,10 +162,10 @@ def verdict(m: dict, target: float) -> str:
     if c == "bad":
         return f"过载（冲到 {m['peak']:.1f}N 后冻结）" if m["overload"] else "发散"
     if c == "slow":
-        return f"600 拍还没到 90%（末段误差 {m['ss_err']:+.2f}N）"
+        return f"{m['ticks']} 拍内未进入误差带（末段误差 {m['ss_err']:+.2f}N）"
     if c == "cycle":
-        return f"到位但抖（末段幅度 {m['ripple']:.2f}N）"
-    return f"90% 到位 {m['t90']} 拍（{m['t90'] * DT:.2f}s）"
+        return f"有波动（末段幅度 {m['ripple']:.2f}N）"
+    return f"首次进入误差带 {m['t90']} 拍（{m['t90'] * DT:.2f}s）"
 
 
 # ---------------------------------------------------------------------------
@@ -173,7 +175,7 @@ CASES = [
     # (S, Kp, f0, 说明)  目标恒为 2.0 N
     (0.020, 10.0, 1.0, "软系统，默认 Kp=10（S·Kp=0.2）"),
     (0.050, 10.0, 1.0, "中等刚度，默认 Kp=10（S·Kp=0.5）"),
-    (0.100, 10.0, 1.0, "偏硬（S·Kp=1，一拍到位）"),
+    (0.100, 10.0, 1.0, "偏硬（S·Kp=1，仍有步长限幅）"),
     (0.200, 10.0, 1.0, "S·Kp=2 但从远处起步 → 被每拍限幅掩蔽"),
     (0.200, 10.0, 1.9, "S·Kp=2 且从目标附近起步 → 等幅抖动"),
     (0.050, 60.0, 1.0, "Kp 过大（S·Kp=3）"),
@@ -233,13 +235,12 @@ def make_figures(
 
     # ---------- 图 A：2×2（稳定性地图 + 三种典型响应） ----------
     fig, axs = plt.subplots(2, 2, figsize=(13.6, 9.6), dpi=170)
-    t = np.arange(600) * DT
 
     def draw(a, cases, ylim, title):
         for (s, kp, f0), col, lab in cases:
             r = simulate(s, kp, ki, u_max=u_max, noise=noise, beta=beta, f0=f0)
             f = np.array(r["trace"]["f"])
-            a.plot(t[: len(f)], f, color=col, lw=1.7, label=lab)
+            a.plot(np.arange(len(f) + 1) * DT, np.r_[f0, f], color=col, lw=1.7, label=lab)
         a.axhline(2.0, color=MUTED, lw=1.0, ls=":")
         a.set_xlim(0, 3.0)
         a.set_ylim(*ylim)
@@ -257,15 +258,20 @@ def make_figures(
             m = simulate(s, kp, ki, u_max=u_max, noise=noise, beta=beta, ticks=600)["metrics"]
             c = classify(m, 2.0)
             if c == "ok":
-                cats["ok"].append((s, kp, m["t90"] + 1))
+                cats["ok"].append((s, kp, m["t90"]))
             else:
                 cats[c].append((s, kp))
 
     ss = np.logspace(math.log10(SWEEP_S[0]), math.log10(SWEEP_S[-1]), 60)
     ax.fill_between(
-        ss, 0.2 / ss, 0.5 / ss, color=GREEN, alpha=0.22, label="$S\\cdot K_p=0.2\\sim0.5$（推荐带）"
+        ss,
+        0.2 / ss,
+        0.5 / ss,
+        color=GREEN,
+        alpha=0.22,
+        label="$S\\cdot K_p=0.2\\sim0.5$（模型参考带）",
     )
-    ax.plot(ss, 2.0 / ss, "--", color=RED, lw=1.4, label="$S\\cdot K_p=2$（理论边界）")
+    ax.plot(ss, 2.0 / ss, "--", color=RED, lw=1.4, label="$S\\cdot K_p=2$（理想纯 P，β=1）")
     if cats["ok"]:
         xs = [c[0] for c in cats["ok"]]
         ys = [c[1] for c in cats["ok"]]
@@ -280,10 +286,10 @@ def make_figures(
             edgecolors="white",
             linewidths=0.6,
             zorder=4,
-            label="收敛（颜色=拍数）",
+            label="入带且末段波动小",
         )
         cb = fig.colorbar(sc, ax=ax, pad=0.02)
-        cb.set_label("收敛拍数", fontsize=8.5)
+        cb.set_label("首次入带拍数", fontsize=8.5)
     if cats["slow"]:
         ax.scatter(
             [c[0] for c in cats["slow"]],
@@ -320,7 +326,7 @@ def make_figures(
     ax.set_yscale("log")
     ax.set_xlabel("等效绳刚度 S (N/count)", color=INK)
     ax.set_ylabel("$Kp_f$ (counts/N)", color=INK)
-    ax.set_title("(a) 稳定性地图：仿真的四类结局 vs 理论边界", color=INK, fontsize=11.5)
+    ax.set_title("(a) 单绳仿真结果与理想纯 P 边界", color=INK, fontsize=11.5)
     ax.legend(fontsize=7.6, loc="lower left", framealpha=0.92)
     ax.grid(color=GRID, lw=0.6, which="both", alpha=0.6)
     if mark_s > 0:
@@ -398,7 +404,7 @@ def make_figures(
         0.5 / s_arr,
         color=GREEN,
         alpha=0.25,
-        label="推荐 $0.2/S \\leq Kp < 0.5/S$",
+        label="模型参考 $0.2/S \\leq Kp < 0.5/S$",
     )
     ax.plot(s_arr, 2.0 / s_arr, "--", color=RED, lw=1.6, label="$Kp_{max}=2/S$（稳定上限）")
     ax.plot(s_arr, 10.0 + 0 * s_arr, "-", color=BLUE, lw=1.6, label="当前默认 $Kp_f=10$")
@@ -460,6 +466,8 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default="run_data/figs", help="出图目录")
     args = ap.parse_args(argv)
 
+    if args.ticks <= 0:
+        ap.error("--ticks 必须大于 0")
     if args.case:
         r = simulate(
             args.s,
@@ -481,8 +489,11 @@ def main(argv=None) -> int:
             f"末段幅度 = {m['ripple']:.3f} N"
         )
         f = r["trace"]["f"]
-        idx = [0, 1, 2, 5, 10, 20, 50, 100, 200, len(f) - 1]
-        print("  抽样轨迹 f(t): " + "  ".join(f"{i}:{f[i]:.2f}" for i in idx if i < len(f)))
+        idx = sorted({0, 1, 2, 5, 10, 20, 50, 100, 200, len(f) - 1})
+        print(
+            "  抽样轨迹（第几拍 / N）  "
+            + "  ".join(f"{i + 1}/{f[i]:.2f}" for i in idx if i < len(f))
+        )
         return 0
 
     run_cases(args.ki, args.u_max, args.noise, args.beta)
